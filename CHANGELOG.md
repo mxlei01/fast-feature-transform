@@ -1,5 +1,61 @@
 # Changelog
 
+## 0.0.5
+
+A saved pipeline or pickle keeps the numbers it fitted. Fit again to get the corrected integer median, pooled category
+mean, quartiles or mean of a constant column below. The version running a transform decides how to apply the
+Yeo-Johnson identity and how to name a product. If a later step uses the old name of a product, change it and fit
+again. For example, after `PolynomialFeatures(columns=["", "x"], degree=(2, 2))`, change `Select(["x"])` to
+`Select(["*x"])`. The old pipeline loads, but the selection raises `EngineError` when it asks for the missing `x`.
+
+Fixed:
+
+- Expanding a column named `""` after a column passed through leaves the first column in place and gives the same
+  names and values on the batch path as on the record path. The batch path could end the process with SIGSEGV in
+  `OneHotEncoder`, `RankHotEncoder`, `BaseNEncoder`, `BinaryEncoder`, `GrayEncoder`, `BackwardDifferenceEncoder`,
+  `HelmertEncoder`, `SumEncoder`, `PolynomialEncoder` and either one-hot encoding of `KBinsDiscretizer`.
+- `PolynomialFeatures` puts the separator after an empty first name. The product of `""` and `x` is `*x`, as
+  `output_columns` reports. At degree 2 the fit used to refuse the two columns it called `x`.
+- `PowerTransformer` returns the input exactly at a Yeo-Johnson lambda of 1 before centering and scaling. Five copies
+  of 1.7e15 give 0 after standardization, where 0.0.4 on macOS gave 5.75. A fit also takes the mean of an exact
+  constant from the value itself. With three copies of 17000000000000004, the mean saved by 0.0.4 leaves -2 after
+  standardization in this version and a new fit gives 0.
+- `GroupAgg` takes the median of integers before rounding to f64. For -10^18 and 10^18 + 63 the median is 31.5, as
+  the mean is. Rounding each integer first gave 0.
+- `JamesSteinEncoder(model="pooled")` keeps the category mean at zero shrinkage. With two categories, each seen
+  twice, and targets 1 and 1 for one and 1e17 and 1e17 for the other, the first gives 1 where 0.0.4 gave 0.
+- `RobustScaler` on -1e308 and 1e308 fits a scale of 1e308 and gives -1 and 1. The difference of the two values
+  overflows, but both quartiles and their difference fit in f64. The scale used to be 1. Asking for the full range
+  still raises `EngineError`.
+- A fit or transform on several Parquet files compares nested fields even when their types print alike. A struct
+  with two i64 fields named `a` and `b` and one with a single i64 field named `a: int64, b` now raise `EngineError`.
+  Reading the two output parts together in PyArrow used to give nulls for both fields of the second row.
+- Passing a duration through to Parquet keeps its unit for readers that use the Arrow schema, also inside a list.
+  Five milliseconds came back as the integer 5 in 0.0.4. A part that holds a duration now carries the Arrow schema.
+- Each occurrence of a step reports its own fitted state, also in a nested pipeline or a pickle saved by 0.0.4.
+  With one `StandardScaler` used twice on 10 and 20, the means are 15 and 0. Both used to read 0 until a save and
+  load. The first occurrence keeps the object passed in and each later one gets a shallow copy at fit.
+- Editing a list or dictionary returned by a fitted attribute leaves later reads unchanged. Assigning to
+  `mean_["x"]` or clearing a column of `label_maps_` used to change what the next read gave while the transform
+  went on using the fitted values.
+
+Changed:
+
+- `transform_parquet` raises `EngineError` before writing any new part if it cannot list the output directory or
+  remove an old part. This includes a directory named like a part. A writable directory that refused a listing
+  used to let a run report success with rows from an earlier run beside the new ones.
+- `transform_memmap` and `parquet_to_memmap` raise `EngineError` when opening `data.mmap.tmp` or `index.json.tmp`
+  if the name is already in use. If a temporary was another name for a published file, a failed write could erase
+  that file's contents. If a run was interrupted, check that no writer is using its temporary files before removing
+  them and trying again.
+
+Costs more:
+
+- Reading a fitted table copies it each time. Keep the result to read it many times. After the first read,
+  `label_maps_` for one column of 100,000 distinct strings takes about 0.81 ms per read here and 63 ns in 0.0.4
+  on free-threaded CPython 3.14 on an Apple M4. These are CPU times for the local build and the published macOS
+  wheel, the median of 11 pairs of fresh processes, each the least of five blocks of 20 and 50,000 reads respectively.
+
 ## 0.0.4
 
 Pipelines and pickles saved by 0.0.1, 0.0.2 or 0.0.3 load in this version and answer as they do in 0.0.3, and versions
