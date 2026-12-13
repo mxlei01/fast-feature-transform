@@ -202,6 +202,43 @@ def test_transform_parquet_replaces_stale_parts(tmp_path: Path) -> None:
     assert sorted(os.listdir(out)) == ["part-00000.parquet", "part-0001.parquet", "part-0001.parquet.tmp"]
 
 
+def test_unreadable_output_directory_cannot_mix_parts_from_two_runs(tmp_path: Path) -> None:
+    # REGRESSION: a directory writable and searchable but not readable let
+    # a run publish a new part without ever seeing the old ones.
+    source = write_parquet(tmp_path / "new.parquet", pa.table({"x": [1, 2]}))
+    select = Select(["x"]).fit([source])
+    out = tmp_path / "out"
+    out.mkdir()
+    old = out / "part-00002.parquet"
+    pq.write_table(pa.table({"x": [77, 88]}), old)
+    out.chmod(0o300)
+    try:
+        if os.access(out, os.R_OK):  # root may still list the directory
+            select.transform_parquet([source], output_dir=out)
+        else:
+            with pytest.raises(EngineError, match="cannot inspect old parts"):
+                select.transform_parquet([source], output_dir=out)
+            assert not (out / "part-00000.parquet").exists()
+            return
+    finally:
+        out.chmod(0o700)
+    assert pq.read_table(out).column("x").to_pylist() == [1, 2]
+
+
+def test_transform_parquet_refuses_a_directory_named_like_a_published_part(tmp_path: Path) -> None:
+    source = write_parquet(tmp_path / "new.parquet", pa.table({"x": [1, 2]}))
+    select = Select(["x"]).fit([source])
+    out = tmp_path / "out"
+    stale = out / "part-00002.parquet"
+    stale.mkdir(parents=True)
+    old = stale / "old.parquet"
+    pq.write_table(pa.table({"x": [77, 88]}), old)
+    with pytest.raises(EngineError, match=r"part-00002\.parquet: cannot remove old part"):
+        select.transform_parquet([source], output_dir=out)
+    assert old.is_file()
+    assert not (out / "part-00000.parquet").exists()
+
+
 def test_part_numbers_have_the_width_of_the_last_one_at_100000_and_100001_parts(tmp_path: Path) -> None:
     # 100,000 parts are numbered 00000 to 99999 and 100,001 parts 000000 to 100000, so a sorted listing of either
     # is the row order. A file of 1,000 row groups read 100 times makes 100,000 parts. A directory that cannot be
@@ -837,6 +874,36 @@ def test_string_view_columns_in_delta_pages_pass_through_with_the_values_pyarrow
     # A part stores no Arrow schema, so pyarrow reads the strings back as string.
     written: pa.Schema = pa.schema([*((name, pa.string()) for name in shares), ("x", pa.float64())])
     assert pq.read_table(tmp_path / "out").equals(table.cast(written))
+
+
+def test_nested_types_with_the_same_display_name_are_still_compared_by_field(tmp_path: Path) -> None:
+    # REGRESSION: a single field whose name contains a type and a comma
+    # printed like two fields. Reading the parts as one dataset then turned
+    # the second record's value into two nulls.
+    first = write_parquet(tmp_path / "first.parquet", pa.table({"x": [{"a": 1, "b": 2}]}))
+    other = write_parquet(tmp_path / "other.parquet", pa.table({"x": [{"a: int64, b": 3}]}))
+    assert pq.read_schema(first) != pq.read_schema(other)
+    for sources in ([first, other], [other] * 15 + [first]):
+        with pytest.raises(EngineError, match="column 'x' has a different nested type"):
+            Select(["x"]).fit(sources, threads=2)
+
+
+@pytest.mark.parametrize("unit", ["s", "ms", "us", "ns"])
+@pytest.mark.parametrize("nested", [False, True])
+def test_parquet_preserves_duration_units(tmp_path: Path, unit: str, *, nested: bool) -> None:
+    # REGRESSION: without the Arrow schema a duration came back as int64,
+    # so five milliseconds and five seconds became indistinguishable.
+    duration = pa.duration(unit)
+    values = pa.array([[5, -8], None], pa.list_(duration)) if nested else pa.array([5, -8, None], duration)
+    table = pa.table({"elapsed": values, "text": ["a", "b", "c"][: len(values)]})
+    source = write_parquet(tmp_path / "source.parquet", table)
+    delta = write_parquet(
+        tmp_path / "delta.parquet", table, use_dictionary=False, column_encoding={"text": "DELTA_BYTE_ARRAY"}
+    )
+    sources = [source, delta]
+    parts = Select(table.column_names).fit(sources).transform_parquet(sources, output_dir=tmp_path / "out")
+    # Identical schemas, even though the text arrives as a dictionary in only one file.
+    assert pa.concat_tables([pq.read_table(part) for part in parts]).equals(pa.concat_tables([table, table]))
 
 
 def test_files_whose_nested_columns_differ_in_type_are_still_refused(tmp_path: Path) -> None:

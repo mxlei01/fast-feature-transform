@@ -10,14 +10,17 @@
 #include <arrow/io/buffered.h>
 #include <arrow/io/file.h>
 #include <arrow/io/interfaces.h>
+#include <arrow/ipc/writer.h>
 #include <arrow/table.h>
 #include <arrow/type_traits.h>
+#include <arrow/util/base64.h>
 #include <arrow/util/binary_view_util.h>
 #include <arrow/util/bit_run_reader.h>
 #include <arrow/util/bitmap_ops.h>
 #include <arrow/util/bitmap_reader.h>
 #include <arrow/util/byte_size.h>
 #include <arrow/util/int_util.h>
+#include <arrow/util/key_value_metadata.h>
 #include <fcntl.h>
 #include <parquet/arrow/reader.h>
 #include <parquet/arrow/schema.h>
@@ -29,7 +32,6 @@
 #include <parquet/file_reader.h>
 #include <parquet/schema.h>
 #include <parquet/types.h>
-#include <sys/stat.h>
 #include <unistd.h>
 
 #include <algorithm>
@@ -1013,15 +1015,15 @@ std::shared_ptr<arrow::Array> epoch_microseconds(const std::shared_ptr<arrow::Ar
 // timestamps and UTC instants do not mean the same numbers, so files must
 // agree on which a column holds; the unit may differ, since every unit is
 // rescaled to microseconds.
-std::string source_kind(const arrow::DataType& type) {
+std::string source_kind(const arrow::DataType& type, const std::string& tag) {
   if (type.id() == arrow::Type::DICTIONARY) {
-    return source_kind(*static_cast<const arrow::DictionaryType&>(type).value_type());
+    return source_kind(*static_cast<const arrow::DictionaryType&>(type).value_type(), tag);
   }
   if (type.id() == arrow::Type::TIMESTAMP) {
     return static_cast<const arrow::TimestampType&>(type).timezone().empty() ? "a timestamp without a time zone"
                                                                              : "a timestamp with a time zone";
   }
-  return type_tag(type);
+  return tag;
 }
 
 // A list column's element tag, named as a fixed-size list's would be ("f32"
@@ -1388,9 +1390,11 @@ Batch batch_from_arrow(const arrow::RecordBatch& input) {
 
 ParquetSource::ParquetSource(const std::vector<std::string>& files, unsigned workers) {
   if (files.empty()) throw Error("no input files given");
+  using NestedTypes = std::vector<std::shared_ptr<arrow::DataType>>;
   struct Prepared {
     File file;
     Schema schema;
+    NestedTypes nested;
     Schema sources;                          // source_kind per column, for the cross-file check
     std::vector<std::string> list_elements;  // plain_list_element per column
     std::exception_ptr error;
@@ -1416,9 +1420,12 @@ ParquetSource::ParquetSource(const std::vector<std::string>& files, unsigned wor
     if (!status.ok()) throw Error(path + ": failed to read schema: " + status.ToString());
     Schema tagged = schema_from_arrow(*schema, path);
     Schema sources;
+    NestedTypes nested;
     std::vector<std::string> list_elements;
     for (const auto& field : schema->fields()) {
-      sources.cols.emplace_back(field->name(), source_kind(*field->type()));
+      const auto& tag = tagged.cols[sources.cols.size()].second;
+      sources.cols.emplace_back(field->name(), source_kind(*field->type(), tag));
+      nested.push_back(nested_without_dictionaries(*field->type()));
       list_elements.push_back(plain_list_element(*field->type()));
     }
     for (const auto& field : reader->manifest().schema_fields) {
@@ -1430,8 +1437,9 @@ ParquetSource::ParquetSource(const std::vector<std::string>& files, unsigned wor
       read_plain_inside_fixed_size_lists(field, false, file.properties);
     }
 
-    return {std::move(file), std::move(tagged), std::move(sources), std::move(list_elements), {}};
+    return {std::move(file), std::move(tagged), std::move(nested), std::move(sources), std::move(list_elements), {}};
   };
+  NestedTypes nested;
   std::vector<std::string> list_elements;  // the first file's, which every later file matches
   auto append = [&](Prepared prepared) {
     if (prepared.error) std::rethrow_exception(prepared.error);
@@ -1439,10 +1447,20 @@ ParquetSource::ParquetSource(const std::vector<std::string>& files, unsigned wor
     if (files_.empty()) {
       schema_ = std::move(prepared.schema);
       sources_ = std::move(prepared.sources);
+      nested = std::move(prepared.nested);
       list_elements = std::move(prepared.list_elements);
     } else {
       require_same_schema(file.path, files_.front().path, prepared.schema, schema_);
       require_same_schema(file.path, files_.front().path, prepared.sources, sources_);
+      // REGRESSION: a field name can contain Arrow's own punctuation.
+      // struct<a: int64, b: int64> can name one field or two. The tags
+      // above give useful diagnostics but cannot prove the types equal.
+      for (std::size_t i = 0; i < nested.size(); ++i) {
+        const auto& got = prepared.nested[i];
+        if (nested[i] == got || (nested[i] && got && nested[i]->Equals(*got))) continue;
+        throw Error(file.path + ": column '" + schema_.cols[i].first + "' has a different nested type than " +
+                    files_.front().path);
+      }
     }
     for (int group = 0; group < file.metadata->num_row_groups(); ++group) {
       tasks_.push_back(Task{files_.size(), group});
@@ -1742,6 +1760,15 @@ bool suits_low_dictionary_limit(const arrow::DataType& type) {
          id == arrow::Type::TIME64 || id == arrow::Type::DURATION;
 }
 
+// Parquet stores durations as unannotated integers. Only a stored Arrow
+// schema gives readers their units, including durations inside a list or struct.
+bool holds_duration(const std::shared_ptr<arrow::Field>& field) {
+  const auto& type = *field->type();
+  if (type.id() == arrow::Type::DURATION) return true;
+  const auto& children = type.fields();
+  return std::any_of(children.begin(), children.end(), holds_duration);
+}
+
 // Whether every dictionary index in `data` lies inside its dictionary, the
 // index of a null row too, for a dictionary column and for one nested in a
 // list or a struct. Arrow's dictionary unifier maps every index of a chunk
@@ -1948,6 +1975,18 @@ void PartWriter::append(const Batch& batch) {
                                                      properties.build());
       if (!writer.ok()) throw Error(state.path + ": " + writer.status().ToString());
       state.writer = std::move(*writer);
+      if (std::any_of(columns.begin(), columns.end(), holds_duration)) {
+        // REGRESSION: without ARROW:schema the units are lost. Storing the
+        // physical batch schema instead would expose text as a dictionary
+        // in one part and as string in another, depending on page encoding.
+        arrow::FieldVector logical;
+        for (const auto& field : columns) logical.push_back(field->WithType(without_dictionaries(field->type())));
+        auto serialized = arrow::ipc::SerializeSchema(*arrow::schema(std::move(logical)));
+        if (!serialized.ok()) throw Error(state.path + ": " + serialized.status().ToString());
+        const auto encoded = arrow::util::base64_encode(static_cast<std::string_view>(**serialized));
+        status = state.writer->AddKeyValueMetadata(arrow::key_value_metadata({"ARROW:schema"}, {encoded}));
+        if (!status.ok()) throw Error(state.path + ": " + status.ToString());
+      }
     }
     if (batch.rows > 0) {
       if (state.pending_rows + batch.rows > kRowGroupRows) state.write_pending();
@@ -2261,18 +2300,16 @@ MemmapSink::MemmapSink(const std::string& dir, const Schema& schema, const std::
   std::error_code ec;
   std::filesystem::create_directories(dir_, ec);
   if (ec) throw Error(dir_ + ": cannot create output directory: " + ec.message());
-  files_->fd = ::open(files_->temp.c_str(), O_RDWR | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
+  // REGRESSION: an existing temporary may be another name for the
+  // published data or index. Truncating either on open destroyed the old
+  // memmap even when the run failed before publishing anything. Acquire
+  // both names exclusively so cleanup also removes only files we created.
+  files_->fd = ::open(files_->temp.c_str(), O_RDWR | O_CREAT | O_EXCL | O_CLOEXEC, 0644);
   if (files_->fd < 0) {
     const int error = errno;
     throw Error(files_->temp + ": cannot create: " + errno_message(error));
   }
   files_->owns_temp = true;
-  struct stat info{};
-  if (::fstat(files_->fd, &info) != 0) {
-    const int error = errno;
-    throw Error(files_->temp + ": cannot inspect: " + errno_message(error));
-  }
-  if (!S_ISREG(info.st_mode)) throw Error(files_->temp + ": cannot preallocate: output is not a regular file");
   if (::ftruncate(files_->fd, static_cast<off_t>(rows_) * static_cast<off_t>(itemsize_)) != 0) {
     const int error = errno;
     throw Error(files_->temp + ": cannot preallocate: " + errno_message(error));
@@ -2418,7 +2455,7 @@ std::string MemmapSink::finish() {
       throw Error(files.temp + ": close failed: " + errno_message(error));
     }
 
-    files.index_fd = ::open(files.index_temp.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
+    files.index_fd = ::open(files.index_temp.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0644);
     if (files.index_fd < 0) {
       const int error = errno;
       throw Error(files.index_temp + ": cannot write: " + errno_message(error));

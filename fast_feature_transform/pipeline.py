@@ -154,7 +154,8 @@ def parquet_to_memmap(X: _ParquetPaths[_PathT], *, output_dir: _StrPath | None =
             directory is created when omitted and removed with its files if
             the call raises. A previous memmap there is replaced only after
             every row is written, so a run that fails before then leaves it
-            untouched.
+            untouched. The writer refuses to open ``data.mmap.tmp`` or
+            ``index.json.tmp`` if the name is already in use.
         threads: Worker threads; 0 uses all cores.
 
     Returns:
@@ -406,11 +407,13 @@ class Pipeline:
             X: A list or tuple of Parquet file paths.
             output_dir: Directory for output part files; a temporary directory
                 is created when omitted and removed with its files if the
-                call raises. Once the run starts, the files named
-                ``part-<number>.parquet`` whose number has five or more
-                digits, and the same names ending in ``.tmp``, are deleted,
-                and a run that fails midway leaves none. Each part number has
-                the width of the last part number, with at least five digits.
+                call raises. Before writing, the run deletes files named
+                ``part-<number>.parquet`` with five or more digits and the
+                same names ending in ``.tmp``. If the directory cannot be
+                listed or a part cannot be removed, the run raises before
+                writing any new part. A run that fails while writing tries
+                to remove the parts it wrote. Each part number has the
+                width of the last part number, with at least five digits.
                 Names are compared with their case: on a volume that ignores
                 case, a file whose name differs from a part's only in case is
                 not deleted, and a run that writes that part writes over it.
@@ -445,6 +448,8 @@ class Pipeline:
         Args:
             X: Input Parquet files, in their desired row order.
             output_dir: Directory for ``data.mmap`` and ``index.json``.
+                The writer refuses to open ``data.mmap.tmp`` or
+                ``index.json.tmp`` if the name is already in use.
 
         Returns:
             The path of ``index.json``. The memmap has the layout that
