@@ -444,9 +444,26 @@ void reject_sources_inside(const std::vector<std::string>& sources, const std::s
 // dropped, a run that writes that part writes over it, and a later run that
 // does not write that part leaves it beside its own parts.
 void clear_parts(const std::string& dir) {
-  std::error_code ec;
-  for (const auto& entry : std::filesystem::directory_iterator(dir, ec)) {
-    if (is_part_file(entry.path())) std::filesystem::remove(entry.path(), ec);
+  // REGRESSION: with write and search permission but no read permission,
+  // listing the directory fails even though writing a new part succeeds.
+  // Ignoring that failure left stale rows beside a successful run's output.
+  try {
+    for (const auto& entry : std::filesystem::directory_iterator(dir)) {
+      const auto& path = entry.path();
+      if (!is_part_file(path)) continue;
+      // A directory in a temporary's place belongs to someone else. If
+      // this run needs its name, opening that temporary will fail. A
+      // directory named like a published part can itself hold stale rows,
+      // so refuse it, even when empty. unlink never removes a directory.
+      if (path.extension() == ".tmp" && std::filesystem::is_directory(entry.symlink_status())) continue;
+      if (::unlink(path.c_str()) != 0) {
+        const int error = errno;
+        throw Error(path.string() +
+                    ": cannot remove old part: " + std::error_code(error, std::generic_category()).message());
+      }
+    }
+  } catch (const std::filesystem::filesystem_error& e) {
+    throw Error(dir + ": cannot inspect old parts: " + e.what());
   }
 }
 
@@ -641,7 +658,11 @@ std::vector<std::string> FittedPipeline::transform_batch(const std::vector<std::
              execution.columns.empty() ? nullptr : &execution.columns, execution.batch_size);
   } catch (...) {
     writers.clear();
-    clear_parts(output_dir);  // a failed run leaves no part that looks valid
+    // Remove the parts already published without masking the original
+    // failure if the directory has become unreadable or unwritable.
+    for (const auto& path : paths) {
+      if (!path.empty()) ::unlink(path.c_str());
+    }
     throw;
   }
   return paths;

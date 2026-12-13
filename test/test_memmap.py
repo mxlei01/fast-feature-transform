@@ -249,6 +249,33 @@ def test_memmap_replaces_a_previous_output_only_when_the_run_succeeds(tmp_path: 
     assert _read(out / "index.json")["n"].tolist() == [9]
 
 
+@pytest.mark.parametrize("name", ["data.mmap", "index.json"])
+@pytest.mark.parametrize("symbolic", [False, True])
+def test_existing_links_at_temporary_names_leave_the_previous_memmap_intact(
+    tmp_path: Path, name: str, *, symbolic: bool
+) -> None:
+    # REGRESSION: opening the temporary used to truncate the published
+    # file before the run had succeeded, even on a later null-row error.
+    source = write_parquet(tmp_path / "old.parquet", pa.table({"x": [1, 2, 3]}))
+    out = tmp_path / "out"
+    index = parquet_to_memmap([source], output_dir=out)
+    data = out / "data.mmap"
+    previous = (data.read_bytes(), index.read_bytes())
+    temporary = out / f"{name}.tmp"
+    if symbolic:
+        temporary.symlink_to(out / name)
+    else:
+        temporary.hardlink_to(out / name)
+    # An index temporary is opened only after every row has been written.
+    rows = [4, None, 6] if name == "data.mmap" else [4, 6]
+    replacement = write_parquet(tmp_path / "new.parquet", pa.table({"x": rows}))
+    with pytest.raises(EngineError, match=f"{name}.tmp: cannot"):
+        parquet_to_memmap([replacement], output_dir=out)
+    assert temporary.samefile(out / name)
+    assert (data.read_bytes(), index.read_bytes()) == previous
+    assert sorted(os.listdir(out)) == sorted(["data.mmap", "index.json", temporary.name])
+
+
 def test_memmap_matches_every_numeric_width_and_bool(tmp_path: Path) -> None:
     table: pa.Table = pa.table(
         {

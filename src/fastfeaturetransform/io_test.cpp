@@ -4794,12 +4794,11 @@ TEST_CASE("MemmapSink rolls back a constructor failure after opening its tempora
   const auto temp = fft::MemmapSink::temp_path(dir.path.string());
   const auto index_temp = fft::MemmapSink::index_path(dir.path.string()) + ".tmp";
   std::ofstream(index_temp) << "unowned index temporary";
-  // Opening a FIFO read/write does not block, but it cannot hold a memmap.
-  // Some platforms let ftruncate succeed on it, so the sink checks its kind.
-  REQUIRE(::mkfifo(temp.c_str(), 0600) == 0);
-  REQUIRE(std::filesystem::is_fifo(temp));
-  REQUIRE_THROWS_WITH((fft::MemmapSink(dir.path.string(), fft::Schema{{{"a", "i32"}}}, {1})),
-                      ContainsSubstring("cannot preallocate"));
+  // An exclusive open can only create a regular file. Refuse its
+  // preallocation after that open, when the sink owns the temporary.
+  const auto message = error_under_file_size_limit(
+      16, [&] { fft::MemmapSink sink(dir.path.string(), fft::Schema{{{"a", "i32"}}}, {5}); });
+  REQUIRE_THAT(message, ContainsSubstring("cannot preallocate"));
   REQUIRE_FALSE(std::filesystem::exists(temp));
   REQUIRE(file_contents(index_temp) == "unowned index temporary");
   REQUIRE_FALSE(std::filesystem::exists(fft::MemmapSink::data_path(dir.path.string())));
@@ -4807,17 +4806,17 @@ TEST_CASE("MemmapSink rolls back a constructor failure after opening its tempora
 }
 
 // An I/O error names the path and ends with the system's text for the
-// error. Opening a directory for writing and renaming a file over a directory
-// both fail with EISDIR on Linux and on macOS. The text for it is each
-// platform's own, so it is taken from std::strerror here.
+// error. Exclusive creation reports EEXIST for an occupied name, and
+// renaming a file over a directory reports EISDIR on Linux and macOS.
 TEST_CASE("MemmapSink errors end with the system's text for the error") {
   const std::string is_a_directory = std::strerror(EISDIR);
   {
     TempDir dir;
     const auto temp = fft::MemmapSink::temp_path(dir.path.string());
-    REQUIRE(std::filesystem::create_directory(temp));
+    REQUIRE(::mkfifo(temp.c_str(), 0600) == 0);
     REQUIRE_THROWS_WITH((fft::MemmapSink(dir.path.string(), fft::Schema{{{"a", "i32"}}}, {1})),
-                        Equals(temp + ": cannot create: " + is_a_directory));
+                        Equals(temp + ": cannot create: " + std::strerror(EEXIST)));
+    REQUIRE(std::filesystem::is_fifo(temp));
   }
   TempDir dir;
   const auto index = fft::MemmapSink::index_path(dir.path.string());
