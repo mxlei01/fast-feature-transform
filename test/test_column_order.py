@@ -203,6 +203,44 @@ def test_a_collision_suffix_keeps_its_value_across_an_artifact_and_a_pickle(coll
         assert list(restored.transform_dict(dict(record))) == list(fitted)
 
 
+# REGRESSION: a column named "" keeps its place after a passthrough.
+# Moving the passthrough column's name left it empty on some platforms.
+# A lookup of "" then found the array already moved to the output.
+@pytest.mark.parametrize(
+    "make_transformer",
+    [
+        OneHotEncoder,
+        RankHotEncoder,
+        BaseNEncoder,
+        BinaryEncoder,
+        GrayEncoder,
+        BackwardDifferenceEncoder,
+        HelmertEncoder,
+        SumEncoder,
+        PolynomialEncoder,
+        pytest.param(lambda: KBinsDiscretizer(n_bins=2, encode="onehot", strategy="uniform"), id="KBinsDiscretizer"),
+    ],
+)
+def test_expansion_finds_an_empty_column_name_after_a_passthrough(
+    make_transformer: Callable[[], Transformer], tmp_path: Path
+) -> None:
+    step: Transformer = make_transformer()
+    if isinstance(step, KBinsDiscretizer):
+        source = pa.table({"keep": ["a", "b"], "": [1.0, 2.0]})
+    else:
+        source = pa.table({"keep": [1, 2], "": ["a", "b"]})
+    path = tmp_path / "input.parquet"
+    pq.write_table(source, path)
+    step.fit([path])
+    expected = [step.transform_dict(row) for row in source.to_pylist()]
+    assert next(iter(expected[0])) == "keep"
+    assert "" not in expected[0]
+    [part] = step.transform_parquet([path], output_dir=tmp_path / "out")
+    actual = pq.read_table(part)
+    assert actual.column_names == list(expected[0])
+    assert actual.to_pylist() == expected
+
+
 @pytest.mark.parametrize("expanding", _EXPANDING)
 @pytest.mark.parametrize("numbers", _NUMBERS_FROM_SCHEMA)
 def test_a_step_given_no_columns_takes_the_columns_known_when_the_fit_starts(

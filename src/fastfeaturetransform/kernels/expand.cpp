@@ -409,7 +409,7 @@ class PolynomialFeatures final : public Kernel {
     for (std::size_t i = 0; i < monomial.size();) {
       std::size_t exponent = 1;
       while (i + exponent < monomial.size() && monomial[i + exponent] == monomial[i]) ++exponent;
-      if (!name.empty()) name += "*";
+      if (i != 0) name += "*";  // An empty first column name still takes a separator.
       name += columns_[monomial[i]];
       if (exponent > 1) name += "^" + std::to_string(exponent);
       i += exponent;
