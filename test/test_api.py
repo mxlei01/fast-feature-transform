@@ -1850,14 +1850,14 @@ def test_a_fitted_attribute_read_that_a_refit_overtakes_leaves_no_stale_state(
 def test_a_fitted_attribute_read_that_binding_the_next_step_overtakes_leaves_no_stale_state(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    # One transformer can be two steps of a pipeline: the fit binds it to the
-    # first step, then to the second, on the same handle.
+    # Rebind a transformer to another stage on the same handle. The
+    # cache has to distinguish stages as well as handles.
     path: Path = tmp_path / "u.parquet"
     pq.write_table(pa.table({"u": ["a", "b"]}), path)
     encoder: _Interleaved = _Interleaved(columns=["u"])
     Pipeline([("first", encoder), ("text", Cast({"u": "utf8"})), ("second", encoder)]).fit([path])
     handle: _core.FittedPipeline = encoder._require_handle()
-    encoder._bind(handle, "first", standalone=False)  # as the fit leaves it between the two steps
+    encoder._bind(handle, "first", standalone=False)
     binds: list[str] = []
 
     def bind_the_second_step_before_the_read_stores(name: str, value: Any) -> None:
@@ -3128,8 +3128,76 @@ def test_number_options_given_as_numpy_numbers_fit_and_answer_like_plain_ones(tr
 def test_fitted_state_is_read_once_per_binding(train_files: list[str]) -> None:
     encoder: LabelEncoder = LabelEncoder(columns=["device"]).fit(train_files)
     first = encoder.label_maps_
-    assert encoder.label_maps_ is first
+    cached = encoder._state()
+    assert encoder.label_maps_ == first
+    assert encoder._state() is cached
     assert encoder.vocab_size("device") == len(first["device"]) + 1
     encoder.fit(train_files)  # a new binding invalidates the cached view
-    assert encoder.label_maps_ is not first
+    assert encoder._state() is not cached
     assert encoder.label_maps_ == first
+
+
+@pytest.mark.parametrize("transformer", _FITTED_TRANSFORMERS)
+def test_editing_a_fitted_table_leaves_the_next_read_unchanged(tmp_path: Path, transformer: type[Transformer]) -> None:
+    # REGRESSION: both levels of a fitted table belong to the caller.
+    # Clearing the returned dict or one column of it used to change the
+    # next read, even though the fitted pipeline went on using the old values.
+    path = tmp_path / "input.parquet"
+    pq.write_table(pa.table({"c": ["a", "b", "a", "b"], "x": [1.0, 2.0, 3.0, 4.0], "y": [0, 1, 1, 0]}), path)
+    step = transformer(**_refit_arguments(transformer)).fit([path])
+    for name, read in _fitted_readers(transformer).items():
+        if name.startswith("vocab_size("):
+            continue
+        result = read(step)
+        if isinstance(result, (dict, list)):
+            expected = copy.deepcopy(result)
+            if isinstance(result, dict):
+                for column in result.values():
+                    if isinstance(column, (dict, list)):
+                        column.clear()
+                assert read(step) == expected, name
+            result.clear()
+            assert read(step) == expected, name
+
+
+@pytest.mark.parametrize("nested", [False, True])
+def test_repeated_steps_keep_their_own_fitted_state(tmp_path: Path, nested: bool) -> None:
+    # REGRESSION: the first scaler sees the raw values and the second
+    # sees the centered ones. Both used to report the second mean until
+    # a save and load rebuilt the tree with a separate object per step.
+    path = tmp_path / "input.parquet"
+    pq.write_table(pa.table({"x": [10.0, 20.0]}), path)
+    scaler = StandardScaler(["x"])
+    step = Pipeline([("scale", scaler)]) if nested else scaler
+    root = Pipeline([("first", step), ("second", step)]).fit([path])
+    assert root["first"] is step
+    assert root["second"] is not step
+    root.save(tmp_path / "saved")
+    for pipe in (root, pickle.loads(pickle.dumps(root)), Pipeline.load(tmp_path / "saved")):
+        for name, expected in (("first", 15.0), ("second", 0.0)):
+            item = pipe[name]
+            fitted = item["scale"] if isinstance(item, Pipeline) else item
+            assert isinstance(fitted, StandardScaler)
+            assert fitted.mean_ == {"x": expected}
+        assert pipe.transform_dict({"x": 20.0}) == {"x": 1.0}
+
+
+def test_unpickling_repeated_steps_at_two_levels_gives_each_its_own_binding(tmp_path: Path) -> None:
+    # REGRESSION: the second copy of the scaler in the first pipeline
+    # belongs to that pipeline. A pickle can repeat both the pipeline and
+    # its scaler. Binding the first pipeline then leaves a new scaler in
+    # the list that the second pipeline copies.
+    path = tmp_path / "input.parquet"
+    pq.write_table(pa.table({"x": [10.0, 20.0]}), path)
+    scaler = StandardScaler(["x"])
+    pair = Pipeline([("a", scaler), ("b", scaler)])
+    root = Pipeline([("first", pair), ("second", pair)]).fit([path])
+
+    # Restore the shared objects that an older pickle held at both levels.
+    shared = Pipeline([("a", scaler), ("b", scaler)])
+    restored = Pipeline.__new__(Pipeline)
+    restored.__setstate__({**root.__getstate__(), "steps": [("first", shared), ("second", shared)]})
+    first, second = restored["first"], restored["second"]
+    assert isinstance(first, Pipeline)
+    assert isinstance(second, Pipeline)
+    assert len({id(step) for _, step in first.steps + second.steps}) == 4
