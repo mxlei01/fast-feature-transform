@@ -394,7 +394,9 @@ TEST_CASE("Yeo-Johnson cached-log arithmetic retains lambda branches and signed 
     for (std::size_t row = 0; row < values.size(); ++row) {
       const double value = values[row];
       double expected = 0.0;
-      if (value >= 0.0) {
+      if (lambda == 1.0) {
+        expected = value;
+      } else if (value >= 0.0) {
         expected = std::fabs(lambda) < epsilon ? std::log1p(value) : std::expm1(lambda * std::log1p(value)) / lambda;
       } else {
         expected = std::fabs(lambda - 2.0) > epsilon ? -std::expm1((2.0 - lambda) * std::log1p(-value)) / (2.0 - lambda)
@@ -912,6 +914,30 @@ TEST_CASE("power_transform standardizes a constant yeo-johnson column by its raw
   }
 }
 
+TEST_CASE("power_transform applies the Yeo-Johnson identity exactly before centering") {
+  // REGRESSION: the identity leaves a constant equal to its fitted mean.
+  // Rounding in expm1(log1p(x)) moved it by several units, all of which
+  // survived the subtraction of the mean and division by 1.
+  const fft::Schema schema{{{"a", "f64"}}};
+  for (bool standardize : {true, false}) {
+    const nlohmann::json params{{"columns", {"a"}}, {"standardize", standardize}};
+    // Three copies of the last value also lose a bit if their sum
+    // rounds before division by three.
+    for (double x : {1e16, -1e16, 1.7000000000000004e16}) {
+      CAPTURE(standardize, x);
+      const auto batch = make_batch({"a"}, {f64_column({x, x, x})});
+      auto fit = fitted("power_transform", params, schema, {batch});
+      auto loaded = resolved("power_transform", params, schema);
+      loaded->load_state(fit->state());
+      for (const auto* kernel : {fit.get(), loaded.get()}) {
+        const auto out = kernel->transform(batch);
+        REQUIRE(column_of(out, "a") == std::vector<double>(3, standardize ? 0.0 : x));
+        paths_agree(*kernel, out, {{"a", x}}, 0);
+      }
+    }
+  }
+}
+
 TEST_CASE("power_transform keeps lambda 1 on a constant column with nulls") {
   // A null teaches nothing, so these values are a constant column and keep
   // Yeo-Johnson's identity lambda. sklearn 1.9.0 checks for a constant column
@@ -921,8 +947,8 @@ TEST_CASE("power_transform keeps lambda 1 on a constant column with nulls") {
                        {make_batch({"a"}, {numeric_column<arrow::DoubleType>({5.0, 5.0, std::nullopt, 5.0})})});
   REQUIRE(kernel->state().at("lambdas").at("a") == 1.0);
   fft::Batch out = kernel->transform(make_batch({"a"}, {f64_column({5.0, 7.0})}));
-  REQUIRE(column_of(out, "a")[0] == Approx(5.0).epsilon(1e-15));  // expm1(log1p(x)), x up to rounding
-  REQUIRE(column_of(out, "a")[1] == Approx(7.0).epsilon(1e-15));
+  REQUIRE(column_of(out, "a")[0] == 5.0);
+  REQUIRE(column_of(out, "a")[1] == 7.0);
 }
 
 // scipy caps a box-cox lambda so that the column's most extreme value

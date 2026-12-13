@@ -100,6 +100,24 @@ def test_james_stein_shrinks_by_the_model(events: list[str]) -> None:
     assert id_like.values_["device"] == {"a": 3.0, "b": 3.0, "c": 3.0, "d": 3.0}
 
 
+def test_james_stein_pooled_keeps_the_mean_at_zero_shrinkage(tmp_path: Path) -> None:
+    # REGRESSION: at zero shrinkage a category keeps its mean.
+    # Subtracting and adding back a large prior erased small means.
+    table = pa.table({"c": ["a", "a", "b", "b", None, None], "y": [1.0, 1.0, 1e20, 1e20, -2.0, -2.0]})
+    path = write_parquet(tmp_path / "targets.parquet", table, row_group_size=2)
+    # Three categories give (K - 3) = 0. Keep both the small positive
+    # mean and the small negative one of the null category.
+    encoder = JamesSteinEncoder(columns=["c"], target="y", model="pooled")
+    pipeline = Pipeline([("pooled", encoder)]).fit([path], threads=2)
+    assert pipeline.transform_dict({"c": "a"}) == {"c": 1.0}
+    assert pipeline.transform_dict({"c": None}) == {"c": -2.0}
+    pipeline.save(tmp_path / "saved")
+    loaded = Pipeline.load(tmp_path / "saved")
+    rows = read_rows(loaded.transform_parquet([path], output_dir=tmp_path / "out"))
+    assert [row["c"] for row in rows] == table.column("y").to_pylist()
+    assert loaded.fit([path], threads=1).transform_dict({"c": "a"}) == {"c": 1.0}
+
+
 # When every category mean is the prior, every category keeps it. Three of
 # these fits reach a quotient of zeros, which the code guards: 0 / 0 in the
 # independent model on a constant target, 1 * 0 / 0 in the pooled one, and
