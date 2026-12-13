@@ -8,6 +8,7 @@ storing it. ``transform`` dispatches on input type: a dict takes the record
 path, and a list of Parquet paths takes the batch path.
 """
 
+import copy
 import json
 import operator
 import threading
@@ -247,6 +248,10 @@ class Pipeline:
     @property
     def steps(self) -> list[Step]:
         """The (name, step) pairs, fitted when the pipeline is.
+
+        If one object occurs more than once in the tree, the first step
+        keeps it at fit and each later step gets a shallow copy with its
+        own fitted state. This applies to nested pipelines too.
 
         A new list every time, holding the same step objects: the fitted plan
         lives in C++ and cannot be edited from Python, so a list that reached
@@ -740,7 +745,9 @@ class Pipeline:
         with self._bind_lock:
             binding = self._binding
             if binding[2] is not None:
-                binding = self._bind_stages(_core.FittedPipeline.load_json(binding[2]), prefix=binding[1], reading=None)
+                binding = self._bind_stages(
+                    _core.FittedPipeline.load_json(binding[2]), prefix=binding[1], reading=None, seen=set()
+                )
             return binding
 
     def _refuse_new_steps(self) -> None:
@@ -811,9 +818,11 @@ class Pipeline:
 
         """
         with self._bind_lock:
-            self._bind_stages(handle, prefix="", reading=reading)
+            self._bind_stages(handle, prefix="", reading=reading, seen=set())
 
-    def _bind_stages(self, handle: _core.FittedPipeline, prefix: str, reading: _Reading | None) -> _PipelineBinding:
+    def _bind_stages(
+        self, handle: _core.FittedPipeline, prefix: str, reading: _Reading | None, seen: set[int]
+    ) -> _PipelineBinding:
         """Recursively give each transformer, then this pipeline, its fitted-state view.
 
         Args:
@@ -822,18 +831,38 @@ class Pipeline:
             reading: The steps the plan was compiled from, or None to bind
                 the steps of an unpickled or loaded pipeline, which cannot
                 change.
+            seen: Ids of the steps already bound in this tree.
 
         Returns:
             The binding it published.
 
         """
         steps: list[Step] = self._steps if reading is None else reading[id(self)][1]
-        for name, step in steps:
+        # REGRESSION: each occurrence has its own binding, even when
+        # restoring a pickle that holds one object under two names. The
+        # second bind used to overwrite the first, so both names reported
+        # what the second step learned. A repeated pipeline needs a copy
+        # of each step inside it too. Keep the lists a fit read intact.
+        distinct: list[Step] | None = None
+        for index, (name, step) in enumerate(steps):
             stage: str = name if prefix == "" else f"{prefix}.{name}"
+            key = id(step)
+            if key in seen:
+                step = copy.copy(step)
+                if isinstance(step, Pipeline) and reading is not None:
+                    reading[id(step)] = (step, reading[key][1])
+                if distinct is None:
+                    distinct = steps.copy()
+                distinct[index] = (name, step)
+            # When restoring a pickle, a repeated pipeline can already
+            # hold a copy made while binding its first occurrence.
+            seen.add(id(step))
             if isinstance(step, Pipeline):
-                step._bind_stages(handle, prefix=stage, reading=reading)
+                step._bind_stages(handle, prefix=stage, reading=reading, seen=seen)
             else:
                 step._bind(handle, stage, standalone=False)
+        if distinct is not None:
+            self._steps = distinct
         # REGRESSION: the handle, the prefix and the cleared manifest are
         # published in one assignment, after every step: nothing observes a
         # half-bound tree. They used to be three attributes written one after

@@ -1,8 +1,8 @@
 """Transformers: Python declarations of the C++ kernels.
 
 Transformers hold kernel parameters only; fit and transform execute in the
-C++ core. After fit, fitted state lives in C++ and the properties here are
-read-only views of it.
+C++ core. After fit, fitted state lives in C++ and the properties here return
+copies of its tables. Editing a copy leaves every later read unchanged.
 """
 
 import contextlib
@@ -785,6 +785,22 @@ class Transformer:
             return cached[1]
         return self._state_of(self._require_binding() if binding is None else binding)
 
+    def _tables(self, key: str) -> dict[str, Any]:
+        """Copy one fitted table per column.
+
+        Args:
+            key: The entry that holds the columns and their tables.
+
+        Returns:
+            A new dict with a new list or dict for each column.
+
+        """
+        # REGRESSION: a fitted property hands out only copies. A shallow
+        # copy suffices for a list or dict of numbers, but label_maps_ and
+        # the other tables have a second level. A caller who edited one
+        # used to change every later read while the engine kept the fit.
+        return {name: table.copy() for name, table in self._state()[key].items()}
+
     def _state_of(self, binding: _Binding) -> dict[str, Any]:
         """Read the fitted state of one binding of this transformer (once per binding).
 
@@ -875,7 +891,7 @@ class LabelEncoder(Transformer):
             Mapping of column name to its category -> index map.
 
         """
-        return self._state()["label_maps"]
+        return self._tables("label_maps")
 
     def vocab_size(self, column: str) -> int:
         """Number of embedding rows needed for a column (len(map) + 1 for unknown).
@@ -1097,7 +1113,7 @@ class GroupAgg(Transformer):
             The keys in table order.
 
         """
-        return self._state()["keys"]
+        return self._state()["keys"].copy()
 
     @property
     def values_(self) -> dict[str, list[Any]]:
@@ -1107,7 +1123,7 @@ class GroupAgg(Transformer):
             Mapping of ``<column>_<agg>`` to its values.
 
         """
-        return self._state()["values"]
+        return self._tables("values")
 
 
 def _group_size(value: object) -> float:
@@ -1257,7 +1273,7 @@ class CountEncoder(Transformer):
             Mapping of column name to its category -> count table.
 
         """
-        return self._state()["counts"]
+        return self._tables("counts")
 
 
 class OrdinalEncoder(Transformer):
@@ -1323,7 +1339,7 @@ class OrdinalEncoder(Transformer):
             Mapping of column name to its sorted category list.
 
         """
-        return self._state()["categories"]
+        return self._tables("categories")
 
 
 class _Expanding(Transformer):
@@ -1380,7 +1396,7 @@ class _Expanding(Transformer):
             Mapping of column name to its sorted category list.
 
         """
-        return self._state()["categories"]
+        return self._tables("categories")
 
 
 class OneHotEncoder(_Expanding):
@@ -1477,7 +1493,7 @@ class _Positional(Transformer):
             Mapping of column name to its sorted category list.
 
         """
-        return self._state()["categories"]
+        return self._tables("categories")
 
 
 class BaseNEncoder(_Positional):
@@ -1623,7 +1639,7 @@ class _Contrast(Transformer):
             Mapping of column name to its sorted category list.
 
         """
-        return self._state()["categories"]
+        return self._tables("categories")
 
 
 class BackwardDifferenceEncoder(_Contrast):
@@ -1850,7 +1866,7 @@ class _TargetBlend(Transformer):
             Mapping of column name to its category -> value table.
 
         """
-        return self._state()["values"]
+        return self._tables("values")
 
     @property
     def null_values_(self) -> dict[str, float | None]:
@@ -1860,7 +1876,7 @@ class _TargetBlend(Transformer):
             Mapping of column name to the null category's value.
 
         """
-        return self._state()["null_values"]
+        return self._state()["null_values"].copy()
 
 
 def _positive(value: Any, what: str) -> float:
@@ -2132,7 +2148,7 @@ class _ShrinkageEncoder(Transformer):
             Mapping of column name to its category -> value table.
 
         """
-        return self._state()["values"]
+        return self._tables("values")
 
     @property
     def null_values_(self) -> dict[str, float | None]:
@@ -2142,7 +2158,7 @@ class _ShrinkageEncoder(Transformer):
             Mapping of column name to the null category's value.
 
         """
-        return self._state()["null_values"]
+        return self._state()["null_values"].copy()
 
 
 JAMES_STEIN_MODELS: frozenset[str] = frozenset({"independent", "pooled", "beta"})
@@ -2465,7 +2481,7 @@ class QuantileEncoder(Transformer):
             Mapping of column name to its categories.
 
         """
-        return self._state()["categories"]
+        return self._tables("categories")
 
     @property
     def encodings_(self) -> dict[str, list[float]]:
@@ -2475,7 +2491,7 @@ class QuantileEncoder(Transformer):
             Mapping of column name to one encoded value per category.
 
         """
-        return self._state()["encodings"]
+        return self._tables("encodings")
 
 
 class SummaryEncoder(Transformer):
@@ -2559,7 +2575,7 @@ class SummaryEncoder(Transformer):
             One prior per quantile.
 
         """
-        return self._state()["priors"]
+        return self._state()["priors"].copy()
 
     @property
     def categories_(self) -> dict[str, list[str]]:
@@ -2569,7 +2585,7 @@ class SummaryEncoder(Transformer):
             Mapping of column name to its categories.
 
         """
-        return self._state()["categories"]
+        return self._tables("categories")
 
     @property
     def encodings_(self) -> dict[str, list[float]]:
@@ -2579,7 +2595,7 @@ class SummaryEncoder(Transformer):
             Mapping of ``<column>_<percentile>`` to one encoded value per category.
 
         """
-        return self._state()["encodings"]
+        return self._tables("encodings")
 
 
 def _flag(value: object, what: str, key: str) -> bool:
@@ -2680,7 +2696,7 @@ class _Scaler(Transformer):
             Mapping of column name to its fitted scale.
 
         """
-        return self._state()["scales"]
+        return self._state()["scales"].copy()
 
 
 class StandardScaler(_Scaler):
@@ -2753,7 +2769,7 @@ class StandardScaler(_Scaler):
             Mapping of column name to its mean.
 
         """
-        return self._state()["means"]
+        return self._state()["means"].copy()
 
     @property
     def var_(self) -> dict[str, float]:
@@ -2763,7 +2779,7 @@ class StandardScaler(_Scaler):
             Mapping of column name to its variance.
 
         """
-        return self._state()["variances"]
+        return self._state()["variances"].copy()
 
     @property
     def n_samples_seen_(self) -> dict[str, int]:
@@ -2773,7 +2789,7 @@ class StandardScaler(_Scaler):
             Mapping of column name to its non-null count.
 
         """
-        return self._state()["counts"]
+        return self._state()["counts"].copy()
 
 
 class MinMaxScaler(_Scaler):
@@ -2851,7 +2867,7 @@ class MinMaxScaler(_Scaler):
             Mapping of column name to its minimum.
 
         """
-        return self._state()["data_min"]
+        return self._state()["data_min"].copy()
 
     @property
     def data_max_(self) -> dict[str, float]:
@@ -2861,7 +2877,7 @@ class MinMaxScaler(_Scaler):
             Mapping of column name to its maximum.
 
         """
-        return self._state()["data_max"]
+        return self._state()["data_max"].copy()
 
     @property
     def data_range_(self) -> dict[str, float]:
@@ -2886,7 +2902,7 @@ class MinMaxScaler(_Scaler):
             Mapping of column name to its offset.
 
         """
-        return self._state()["mins"]
+        return self._state()["mins"].copy()
 
     @property
     def n_samples_seen_(self) -> int:
@@ -2943,7 +2959,7 @@ class MaxAbsScaler(_Scaler):
             Mapping of column name to its maximum magnitude.
 
         """
-        return self._state()["max_abs"]
+        return self._state()["max_abs"].copy()
 
     @property
     def n_samples_seen_(self) -> int:
@@ -3182,7 +3198,7 @@ class RobustScaler(Transformer):
             Mapping of column name to its center.
 
         """
-        return self._state()["center"]
+        return self._state()["center"].copy()
 
     @property
     def scale_(self) -> dict[str, float | None]:
@@ -3192,7 +3208,7 @@ class RobustScaler(Transformer):
             Mapping of column name to its scale.
 
         """
-        return self._state()["scale"]
+        return self._state()["scale"].copy()
 
 
 MAX_QUANTILES: int = 100_000
@@ -3286,7 +3302,7 @@ class QuantileTransformer(Transformer):
             The reference quantiles.
 
         """
-        return self._state()["references"]
+        return self._state()["references"].copy()
 
     @property
     def quantiles_(self) -> dict[str, list[float]]:
@@ -3296,7 +3312,7 @@ class QuantileTransformer(Transformer):
             Mapping of column name to its quantile grid.
 
         """
-        return self._state()["quantiles"]
+        return self._tables("quantiles")
 
 
 MAX_OUTPUTS: int = 4096
@@ -3423,7 +3439,7 @@ class KBinsDiscretizer(Transformer):
             Mapping of column name to its edges.
 
         """
-        return self._state()["bin_edges"]
+        return self._tables("bin_edges")
 
     @property
     def n_bins_(self) -> dict[str, int]:
@@ -3433,7 +3449,7 @@ class KBinsDiscretizer(Transformer):
             Mapping of column name to its bin count.
 
         """
-        return {name: len(edges) - 1 for name, edges in self.bin_edges_.items()}
+        return {name: len(edges) - 1 for name, edges in self._state()["bin_edges"].items()}
 
 
 def _monomial_name(columns: Sequence[str], monomial: tuple[int, ...]) -> str:
@@ -3783,7 +3799,7 @@ class SplineTransformer(Transformer):
             Mapping of column name to its ``n_knots`` knot positions.
 
         """
-        return self._state()["knots"]
+        return self._tables("knots")
 
 
 class PowerTransformer(Transformer):
@@ -3853,7 +3869,7 @@ class PowerTransformer(Transformer):
             Mapping of column name to its lambda.
 
         """
-        return self._state()["lambdas"]
+        return self._state()["lambdas"].copy()
 
     @property
     def means_(self) -> dict[str, float] | None:
@@ -3863,7 +3879,8 @@ class PowerTransformer(Transformer):
             Mapping of column name to the center subtracted at transform.
 
         """
-        return self._state()["means"]
+        table = self._state()["means"]
+        return None if table is None else table.copy()
 
     @property
     def scales_(self) -> dict[str, float] | None:
@@ -3873,4 +3890,5 @@ class PowerTransformer(Transformer):
             Mapping of column name to the scale divided out at transform.
 
         """
-        return self._state()["scales"]
+        table = self._state()["scales"]
+        return None if table is None else table.copy()
