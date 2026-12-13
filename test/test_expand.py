@@ -76,6 +76,23 @@ def test_polynomial_features_expands_across_columns(numbers: list[str], tmp_path
     assert table.column("price*height").to_pylist() == [10.0, 21.0]
 
 
+# REGRESSION: the product of "" and "x" is named "*x", as output_columns
+# reports. The kernel skipped the separator after the empty name and called
+# the product "x", colliding with the linear term.
+def test_polynomial_features_keeps_the_separator_after_an_empty_name(tmp_path: Path) -> None:
+    path = write_parquet(tmp_path / "empty.parquet", pa.table({"": [2.0], "x": [3.0]}))
+    expand = PolynomialFeatures(columns=["", "x"]).fit([path])
+    expected = {"1": 1.0, "": 2.0, "x": 3.0, "^2": 4.0, "*x": 6.0, "x^2": 9.0}
+    assert expand.output_columns == list(expected)
+    assert expand.transform_dict({"": 2.0, "x": 3.0}) == expected
+    assert read_rows(expand.transform_parquet([path], output_dir=tmp_path / "out")) == [expected]
+
+    # Without the linear term the wrong name survived the fit.
+    product = PolynomialFeatures(columns=["", "x"], degree=(2, 2), interaction_only=True, include_bias=False)
+    assert product.output_columns == ["*x"]
+    assert product.fit([path]).transform_dict({"": 2.0, "x": 3.0}) == {"*x": 6.0}
+
+
 def test_polynomial_features_honours_degree_interaction_and_bias(numbers: list[str], tmp_path: Path) -> None:
     cubed: PolynomialFeatures = PolynomialFeatures(columns=["price", "height"], degree=3, include_bias=False)
     assert cubed.output_columns == [

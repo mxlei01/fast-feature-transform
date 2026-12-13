@@ -294,7 +294,8 @@ class ContrastEncode final : public Kernel {
     out.rows = batch.rows;
     for (std::size_t i = 0; i < batch.names.size(); ++i) {
       if (std::find(columns_.begin(), columns_.end(), batch.names[i]) != columns_.end()) continue;
-      out.names.push_back(std::move(batch.names[i]));
+      // Keep the names intact for batch.find("") below. A moved-from name can be empty.
+      out.names.push_back(batch.names[i]);
       out.cols.push_back(std::move(batch.cols[i]));
     }
     for (const std::string& name : columns_) {
