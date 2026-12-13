@@ -107,6 +107,23 @@ def test_group_agg_computes_each_aggregate_with_explicit_types(events: list[str]
             assert type(value) is type(zeros[name])
 
 
+def test_group_agg_rounds_integer_medians_after_the_midpoint(tmp_path: Path) -> None:
+    # REGRESSION: for two integers the median equals their mean.
+    # Rounding each to f64 first lost their entire sum.
+    values = [-(10**18), 10**18 + 63]
+    table = pa.table({"k": ["a", "a"], "x": values})
+    path = write_parquet(tmp_path / "pairs.parquet", table, row_group_size=1)
+    agg = GroupAgg(key="k", aggs={"x": ["median", "mean"]})
+    pipeline = Pipeline([("agg", agg)]).fit([path], threads=2)
+    expected = {"k": "a", "x_median": statistics.median(values), "x_mean": 31.5}
+    assert pipeline.transform_dict({"k": "a"}) == expected
+    pipeline.save(tmp_path / "saved")
+    loaded = Pipeline.load(tmp_path / "saved")
+    assert loaded.transform_dict({"k": "a"}) == expected
+    assert read_table(loaded.transform_parquet([path], output_dir=tmp_path / "out")).to_pylist() == [expected] * 2
+    assert loaded.fit([path], threads=1).transform_dict({"k": "a"}) == expected
+
+
 def test_group_agg_integer_keys_and_key_type_checks(tmp_path: Path) -> None:
     table: pa.Table = pa.table({"uid": pa.array([7, 12, 7], pa.int32()), "n": pa.array([1.0, 2.0, 5.0], pa.float64())})
     path: str = write_parquet(tmp_path / "ints.parquet", table)

@@ -72,6 +72,24 @@ def test_robust_scaler_centres_on_the_median_and_scales_by_the_quantile_range(
     assert unit.scale_["price"] == pytest.approx(3.5 / 1.3489795003921634)
 
 
+def test_robust_scaler_interpolates_quartiles_across_an_overflowing_span(tmp_path: Path) -> None:
+    # REGRESSION: the middle half fits in f64 even though the full range
+    # overflows. Interpolating with that range gave a scale of 1.
+    path = write_parquet(tmp_path / "wide.parquet", pa.table({"x": [-1e308, 1e308]}), row_group_size=1)
+    scaler = RobustScaler(columns=["x"])
+    pipeline = Pipeline([("scale", scaler)]).fit([path], threads=2)
+    assert scaler.scale_["x"] == pytest.approx(1e308)
+    assert pipeline.transform_dict({"x": 1e308}) == {"x": pytest.approx(1.0)}
+    pipeline.save(tmp_path / "saved")
+    loaded = Pipeline.load(tmp_path / "saved")
+    rows = read_rows(loaded.transform_parquet([path], output_dir=tmp_path / "out"))
+    assert [row["x"] for row in rows] == pytest.approx([-1.0, 1.0])
+    assert loaded.fit([path], threads=1).transform_dict({"x": -1e308}) == {"x": pytest.approx(-1.0)}
+    # The full range itself still cannot be represented.
+    with pytest.raises(EngineError, match="fits a scale that is not finite"):
+        RobustScaler(quantile_range=(0.0, 100.0)).fit([path])
+
+
 def test_robust_scaler_unit_variance_reads_a_tiny_q_min_as_scikit_learn_does(tmp_path: Path) -> None:
     """A q_min whose q_min / 100 is below the smallest normal double fits scikit-learn's scale.
 

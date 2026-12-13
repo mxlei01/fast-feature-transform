@@ -9,6 +9,7 @@
 #include <format>
 #include <limits>
 #include <optional>
+#include <type_traits>
 #include <unordered_map>
 
 #include "fastfeaturetransform/kernels/cast_table.hpp"
@@ -32,10 +33,10 @@ namespace {
 //   * types stay explicit: count is i64; sum is i64 for integer columns (an
 //     overflow is an error) and f64 for floats (a summed value of 2^900 or
 //     more in magnitude is an error, so the sum itself never overflows); mean
-//     is the exact sum in f64 divided by the count, median is computed in
-//     f64; min and max keep the column's type; NaN or infinity in a column
-//     with any aggregate but count is an error, because the fitted table is
-//     JSON, and -0.0 reads as 0.0
+//     is the exact sum in f64 divided by the count, median rounds to f64
+//     after selecting the middle values; min and max keep the column's
+//     type. NaN or infinity in a column with any aggregate but count is
+//     an error, because the fitted table is JSON, and -0.0 reads as 0.0
 //   * each aggregated column is replaced by one output per agg, named
 //     <column>_<agg> and appended after the remaining columns in
 //     column-name order and then the listed agg order (as label_encode
@@ -109,15 +110,15 @@ struct Acc {
   ExactSum fsum;
 };
 
-// The median of a buffer (reordered in place); the midpoint of the two
-// middle values for an even count, as pandas does. (lower + upper) / 2
-// rounds once (the addition is exact under cancellation and in the
-// subnormal range); the halves are the fallback when the addition overflows.
-double median_of(SpillVector<double>& values) {
+// Keep integers exact through selection and addition. Converting the
+// neighbors to double first can erase their entire midpoint when they have
+// opposite signs and magnitudes above 2^53.
+template <typename T>
+double median_of(SpillVector<T>& values) {
   if (values.empty()) return 0.0;
   const std::size_t middle = values.size() / 2;
-  double upper;
-  double lower = 0.0;
+  T upper;
+  T lower = 0;
   if (values.spilled()) {
     values.sort();
     upper = values[middle];
@@ -129,10 +130,37 @@ double median_of(SpillVector<double>& values) {
     upper = *at;
     if (values.size() % 2 == 0) lower = *std::max_element(memory.begin(), at);
   }
-  if (values.size() % 2 == 1) return upper;
-  const double midpoint = (lower + upper) / 2;
-  return std::isfinite(midpoint) ? midpoint : lower / 2 + upper / 2;
+  if (values.size() % 2 == 1) return static_cast<double>(upper);
+  if constexpr (std::is_integral_v<T>) {
+    return static_cast<double>(Int128{lower} + upper) / 2.0;
+  } else {
+    // The sum is exact under cancellation and in the subnormal range.
+    // Add halves only if the full sum overflows.
+    const double midpoint = (lower + upper) / 2;
+    return std::isfinite(midpoint) ? midpoint : lower / 2 + upper / 2;
+  }
 }
+
+// One spill buffer per (key, median column) of this type. Integer and
+// floating buffers draw from the same fit budget.
+template <typename T>
+struct MedianBuffers {
+  std::size_t columns = 0;
+  std::vector<SpillVector<T>> buffers;
+
+  SpillVector<T>& at(std::size_t slot, std::size_t column) { return buffers[slot * columns + column]; }
+
+  void merge(std::size_t slot, MedianBuffers& from, std::size_t source) {
+    for (std::size_t m = 0; m < columns; ++m) at(slot, m).append(std::move(from.at(source, m)));
+  }
+
+  double take(std::size_t slot, std::size_t column) {
+    auto& buffer = at(slot, column);
+    const double median = median_of(buffer);
+    buffer.release();
+    return median;
+  }
+};
 
 using IntIndex = ankerl::unordered_dense::map<int64_t, std::size_t>;
 
@@ -164,7 +192,6 @@ class GroupAgg final : public Kernel {
       column.count_only = column.aggs.size() == 1 && column.aggs[0] == Agg::Count;
       column.sums = wants(Agg::Sum) || wants(Agg::Mean);
       column.minmax = wants(Agg::Min) || wants(Agg::Max);
-      if (wants(Agg::Median)) column.median = static_cast<int>(medians_++);
       columns_.push_back(std::move(column));
     }
     // Fit reads the key and every aggregated column; once fitted, transform
@@ -198,6 +225,8 @@ class GroupAgg final : public Kernel {
     }
     if (!fitted) {
       key_kind_ = kind;
+      integer_medians_ = 0;
+      float_medians_ = 0;
       // The aggregated columns are read at fit only; a fitted table needs
       // just the key, whatever else the input holds.
       for (Column& column : columns_) {
@@ -207,6 +236,9 @@ class GroupAgg final : public Kernel {
         require_numeric(column, *type, where);
         column.tag = *type;
         column.family = family_of_tag(*type).value_or(Family::Utf8);
+        if (std::find(column.aggs.begin(), column.aggs.end(), Agg::Median) != column.aggs.end()) {
+          column.median = column.family == Family::Integer ? integer_medians_++ : float_medians_++;
+        }
       }
     }
     for (const std::string& name : outputs) {
@@ -226,14 +258,15 @@ class GroupAgg final : public Kernel {
     IntIndex int_slots;
     std::size_t slots = 0;
     std::size_t columns = 0;
-    std::size_t medians = 0;
-    std::vector<Acc> accs;                     // slots * columns
-    std::vector<SpillVector<double>> buffers;  // slots * medians
+    std::vector<Acc> accs;  // slots * columns
+    MedianBuffers<int64_t> integers;
+    MedianBuffers<double> floats;
 
     std::size_t add_slot() {
       ++slots;
       accs.resize(slots * columns);
-      buffers.resize(slots * medians);
+      integers.buffers.resize(slots * integers.columns);
+      floats.buffers.resize(slots * floats.columns);
       return slots - 1;
     }
   };
@@ -241,7 +274,8 @@ class GroupAgg final : public Kernel {
   std::unique_ptr<AccState> make_state() const override {
     auto state = std::make_unique<State>();
     state->columns = columns_.size();
-    state->medians = medians_;
+    state->integers.columns = integer_medians_;
+    state->floats.columns = float_medians_;
     return state;
   }
 
@@ -270,10 +304,7 @@ class GroupAgg final : public Kernel {
         const int64_t slot = slots[static_cast<std::size_t>(row)];
         return slot < 0 ? nullptr : &state.accs[static_cast<std::size_t>(slot) * columns_.size() + c];
       };
-      auto buffer_at = [&](int64_t row) -> SpillVector<double>& {
-        const auto slot = static_cast<std::size_t>(slots[static_cast<std::size_t>(row)]);
-        return state.buffers[slot * medians_ + static_cast<std::size_t>(column.median)];
-      };
+      auto slot_at = [&](int64_t row) { return static_cast<std::size_t>(slots[static_cast<std::size_t>(row)]); };
       if (column.count_only) {  // the null bitmap is all it needs, plus dictionary entries when nullable
         if (array.type_id() == arrow::Type::DICTIONARY &&
             static_cast<const arrow::DictionaryArray&>(array).dictionary()->null_count() != 0) {
@@ -300,7 +331,7 @@ class GroupAgg final : public Kernel {
             acc->imin = std::min(acc->imin, value);
             acc->imax = std::max(acc->imax, value);
           }
-          if (column.median >= 0) buffer_at(row).push_back(static_cast<double>(value));
+          if (column.median) state.integers.at(slot_at(row), *column.median).push_back(value);
         });
       } else {
         for_each_floating(array, stage, column.name, [&](int64_t row, bool is_null, double value) {
@@ -327,7 +358,7 @@ class GroupAgg final : public Kernel {
             acc->fmin = std::min(acc->fmin, value);
             acc->fmax = std::max(acc->fmax, value);
           }
-          if (column.median >= 0) buffer_at(row).push_back(value);
+          if (column.median) state.floats.at(slot_at(row), *column.median).push_back(value);
         });
       }
     }
@@ -384,11 +415,7 @@ class GroupAgg final : public Kernel {
         Feature feature = make_feature(column, agg);
         for (std::size_t slot : order) {
           const Acc& acc = merged->accs[slot * columns_.size() + c];
-          SpillVector<double>* buffer =
-              column.median >= 0 ? &merged->buffers[slot * medians_ + static_cast<std::size_t>(column.median)]
-                                 : nullptr;
-          push_value(feature, column, agg, acc, buffer);
-          if (agg == Agg::Median && buffer != nullptr) buffer->release();
+          push_value(feature, column, agg, acc, *merged, slot);
         }
         features_.push_back(std::move(feature));
       }
@@ -576,10 +603,10 @@ class GroupAgg final : public Kernel {
     std::vector<Agg> aggs;
     std::string tag;  // the input type, fixed at fit or load
     Family family = Family::Utf8;
-    bool count_only = false;  // only count: the null bitmap suffices, whatever the type
-    bool sums = false;        // keep the running sum (for sum or mean)
-    bool minmax = false;      // keep min and max
-    int median = -1;          // index among the buffered columns, or -1
+    bool count_only = false;            // only count: the null bitmap suffices, whatever the type
+    bool sums = false;                  // keep the running sum (for sum or mean)
+    bool minmax = false;                // keep min and max
+    std::optional<std::size_t> median;  // index among buffered columns of the same family
   };
 
   // One output column: its values in key order, integer or floating.
@@ -625,7 +652,8 @@ class GroupAgg final : public Kernel {
     return feature;
   }
 
-  void push_value(Feature& feature, const Column& column, Agg agg, const Acc& acc, SpillVector<double>* buffer) const {
+  void push_value(Feature& feature, const Column& column, Agg agg, const Acc& acc, State& state,
+                  std::size_t slot) const {
     const bool integer = column.family == Family::Integer;
     auto float_sum = [&] {
       const double sum = acc.fsum.value();
@@ -670,7 +698,8 @@ class GroupAgg final : public Kernel {
         }
         return;
       case Agg::Median:
-        feature.doubles.push_back(buffer == nullptr ? 0.0 : median_of(*buffer));
+        feature.doubles.push_back(integer ? state.integers.take(slot, *column.median)
+                                          : state.floats.take(slot, *column.median));
         return;
     }
   }
@@ -783,11 +812,8 @@ class GroupAgg final : public Kernel {
         a.fmin = std::min(a.fmin, b.fmin);
         a.fmax = std::max(a.fmax, b.fmax);
       }
-      for (std::size_t m = 0; m < medians_; ++m) {
-        SpillVector<double>& dst = into.buffers[target[slot] * medians_ + m];
-        SpillVector<double>& src = from.buffers[slot * medians_ + m];
-        dst.append(std::move(src));
-      }
+      into.integers.merge(target[slot], from.integers, slot);
+      into.floats.merge(target[slot], from.floats, slot);
     }
   }
 
@@ -805,7 +831,8 @@ class GroupAgg final : public Kernel {
 
   std::string key_;
   std::vector<Column> columns_;
-  std::size_t medians_ = 0;
+  std::size_t integer_medians_ = 0;
+  std::size_t float_medians_ = 0;
   KeyKind key_kind_ = KeyKind::Utf8;
   std::vector<std::string> str_keys_;  // fitted keys, sorted
   std::vector<int64_t> int_keys_;

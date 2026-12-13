@@ -754,6 +754,9 @@ class TargetBlend final : public Kernel {
         return weight * mean + (1 - weight) * prior_;
       }
       case Model::Pooled:
+        // At zero shrinkage the category keeps its mean. Subtracting a
+        // much larger prior and adding it back can erase the mean entirely.
+        if (totals.pooled == 0.0) return mean;
         return prior_ + (1 - totals.pooled) * (mean - prior_);
       case Model::Beta:
         break;

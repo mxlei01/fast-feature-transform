@@ -609,12 +609,25 @@ class RobustScale final : public Kernel {
   }
 
  private:
+  // Keep numpy's rounding unless the two neighbors span more than f64
+  // can hold. Then interpolate without forming their difference. An
+  // infinite span can otherwise give +inf for the lower quartile and -inf
+  // for the upper one, making the near-zero rule pick a scale of 1.
+  static double scale_quantile(const SpillVector<double>& buffer, double q) {
+    const double value = quantile_at(buffer, q, QuantileMethod::Linear);
+    if (std::isfinite(value)) return value;
+    // quantile_at returns the last value directly at the upper endpoint,
+    // so the failed interpolation always has a right neighbor.
+    const double index = static_cast<double>(buffer.size() - 1) * q;
+    const auto left = static_cast<std::size_t>(index);
+    return std::lerp(buffer[left], buffer[left + 1], index - static_cast<double>(left));
+  }
+
   // The scale of one column: its quantile width, divided by adjust_. A width
   // below 10 * epsilon becomes 1 first, upstream's near-zero rule, so a
   // constant column survives.
   double scale_of(const std::string& name, const SpillVector<double>& buffer) const {
-    const double width = quantile_at(buffer, high_ / 100.0, QuantileMethod::Linear) -
-                         quantile_at(buffer, low_ / 100.0, QuantileMethod::Linear);
+    const double width = scale_quantile(buffer, high_ / 100.0) - scale_quantile(buffer, low_ / 100.0);
     const double scale = width < 10.0 * std::numeric_limits<double>::epsilon() ? 1.0 : width;
     return fitted_number(scale / adjust_, stage, name, "scale");
   }

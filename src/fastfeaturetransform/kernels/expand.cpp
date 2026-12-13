@@ -1132,6 +1132,10 @@ double yeo_johnson_logged(double x, double logarithm, double lambda) {
 }
 
 double yeo_johnson_value(double x, double lambda) {
+  // The standardizer learns the raw mean of a constant column. At lambda 1
+  // the transform is the identity, but expm1(log1p(x)) can move a large x
+  // by several units before that mean is subtracted.
+  if (lambda == 1.0) return x;
   return yeo_johnson_logged(x, std::log1p(x >= 0.0 ? x : -x), lambda);
 }
 
@@ -1834,6 +1838,17 @@ class PowerTransform final : public Kernel {
       values.rewrite([&](std::size_t, double value) {
         return box_cox_ ? box_cox_value(value, fit.lambda) : yeo_johnson_value(value, fit.lambda);
       });
+    } else {
+      // The constant check also catches nearly constant columns. Only an
+      // exact constant can use its first value as the mean, avoiding a
+      // rounding of the sum before division that can shift it by one ulp.
+      const double first = values.front();
+      bool equal = true;
+      values.for_each([&](std::size_t, double value) { equal = equal && value == first; });
+      if (equal) {
+        fit.mean = first == 0.0 ? 0.0 : first;
+        return;
+      }
     }
     const double mean = exact_sum(values, where, [](double value) { return value; }) / count;
     const double correction = exact_sum(values, where, [&](double value) { return value - mean; });
