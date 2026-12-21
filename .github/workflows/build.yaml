@@ -44,14 +44,14 @@ jobs:
     - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
     - name: Install build tools
       run: sudo apt-get update && sudo apt-get install -y bison pkg-config g++-14
-    - uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2  # v10.3.3
+    - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951  # v10.4.2
       with:
         # The uv that wrote uv.lock.
-        version: "0.13.6"
-        # The checksum of 0.13.6's uv-x86_64-unknown-linux-gnu.tar.gz, as uv's
+        version: "0.13.17"
+        # The checksum of 0.13.17's uv-x86_64-unknown-linux-gnu.tar.gz, as uv's
         # release lists it: the download is checked against it whatever
         # checksums this setup-uv knows.
-        checksum: "f29c3e94ffabd7e6f3ba521dba169a9b7ec12100bf3257087f0f24f6123f3645"
+        checksum: "aed32e5d7f83da8d91dc5cd266791282eb2c4d0393ae825d26786d1cf72ac55c"
     # The install tree is the only thing worth caching: every build directory
     # (Python module and C++ tests) links against this one copy. It is saved
     # right after the build so a failing test never throws the build away.
@@ -101,13 +101,13 @@ jobs:
     - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
     - name: Install build tools
       run: sudo apt-get update && sudo apt-get install -y bison pkg-config g++-14
-    - uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2  # v10.3.3
+    - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951  # v10.4.2
       with:
-        version: "0.13.6"
-        # The checksum of 0.13.6's uv-x86_64-unknown-linux-gnu.tar.gz, as uv's
+        version: "0.13.17"
+        # The checksum of 0.13.17's uv-x86_64-unknown-linux-gnu.tar.gz, as uv's
         # release lists it: the download is checked against it whatever
         # checksums this setup-uv knows.
-        checksum: "f29c3e94ffabd7e6f3ba521dba169a9b7ec12100bf3257087f0f24f6123f3645"
+        checksum: "aed32e5d7f83da8d91dc5cd266791282eb2c4d0393ae825d26786d1cf72ac55c"
     - name: Restore the static Arrow build
       uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9  # v6.1.0
       with:
@@ -141,13 +141,13 @@ jobs:
     - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
     - name: Install build tools
       run: sudo apt-get update && sudo apt-get install -y bison pkg-config g++-14
-    - uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2  # v10.3.3
+    - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951  # v10.4.2
       with:
-        version: "0.13.6"
-        # The checksum of 0.13.6's uv-x86_64-unknown-linux-gnu.tar.gz, as uv's
+        version: "0.13.17"
+        # The checksum of 0.13.17's uv-x86_64-unknown-linux-gnu.tar.gz, as uv's
         # release lists it: the download is checked against it whatever
         # checksums this setup-uv knows.
-        checksum: "f29c3e94ffabd7e6f3ba521dba169a9b7ec12100bf3257087f0f24f6123f3645"
+        checksum: "aed32e5d7f83da8d91dc5cd266791282eb2c4d0393ae825d26786d1cf72ac55c"
     - name: Restore the static Arrow build
       uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9  # v6.1.0
       with:

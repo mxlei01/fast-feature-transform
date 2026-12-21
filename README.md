@@ -128,7 +128,7 @@ make cpp-sanitize  # the C++ tests under AddressSanitizer and UndefinedBehaviorS
   SciPy, whose code some kernels follow line by line, with each one's license. When one changes version, a library is
   added or more code is adapted, update the file, and add any new license to the `license` expression in
   `pyproject.toml`.
-- **uv** itself is pinned to 0.13.6 in `.github/workflows/build.yaml`, the version that writes the lock. CI takes its
+- **uv** itself is pinned to 0.13.17 in `.github/workflows/build.yaml`, the version that writes the lock. CI takes its
   checksum from the workflow until setup-uv lists it.
 
 ### Make targets
