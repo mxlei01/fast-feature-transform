@@ -90,6 +90,19 @@ def test_robust_scaler_interpolates_quartiles_across_an_overflowing_span(tmp_pat
         RobustScaler(quantile_range=(0.0, 100.0)).fit([path])
 
 
+def test_robust_scaler_keeps_a_result_that_fits_when_a_step_towards_it_overflows(tmp_path: Path) -> None:
+    # REGRESSION: -1.2e308 less the center is past f64's largest value, so the first value came out as -inf. It is
+    # four scales below the center.
+    far: str = write_parquet(tmp_path / "far.parquet", pa.table({"x": [-1.2e308, 8.9e307, 8.9e307, 8.9e307]}))
+    scaler: RobustScaler = RobustScaler(columns=["x"]).fit([far])
+    rows: list[dict[str, Any]] = read_rows(scaler.transform_parquet([far], output_dir=tmp_path / "out"))
+    assert [row["x"] for row in rows] == [pytest.approx(-4.0), 0.0, 0.0, 0.0]
+    assert scaler.transform_dict({"x": -1.2e308}) == rows[0]
+    # REGRESSION: the sum of the two middle values overflows too, which refused a column whose median fits.
+    even: str = write_parquet(tmp_path / "even.parquet", pa.table({"x": [1e308, 1.2e308]}))
+    assert RobustScaler(columns=["x"]).fit([even]).center_ == {"x": pytest.approx(1.1e308)}
+
+
 def test_robust_scaler_unit_variance_reads_a_tiny_q_min_as_scikit_learn_does(tmp_path: Path) -> None:
     """A q_min whose q_min / 100 is below the smallest normal double fits scikit-learn's scale.
 
