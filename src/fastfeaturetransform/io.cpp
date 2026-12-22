@@ -61,6 +61,29 @@ namespace {
 
 std::shared_ptr<arrow::DataType> without_dictionaries(const std::shared_ptr<arrow::DataType>& type, bool tag = false);
 
+// The list, struct or map `type` with `fields` in place of its own, or null
+// for any other type.
+std::shared_ptr<arrow::DataType> with_fields(const arrow::DataType& type, const arrow::FieldVector& fields) {
+  switch (type.id()) {
+    case arrow::Type::LIST:
+      return arrow::list(fields.front());
+    case arrow::Type::LARGE_LIST:
+      return arrow::large_list(fields.front());
+    case arrow::Type::FIXED_SIZE_LIST:
+      return arrow::fixed_size_list(fields.front(), static_cast<const arrow::FixedSizeListType&>(type).list_size());
+    case arrow::Type::LIST_VIEW:
+      return arrow::list_view(fields.front());
+    case arrow::Type::LARGE_LIST_VIEW:
+      return arrow::large_list_view(fields.front());
+    case arrow::Type::STRUCT:
+      return arrow::struct_(fields);
+    case arrow::Type::MAP:
+      return std::make_shared<arrow::MapType>(fields.front(), static_cast<const arrow::MapType&>(type).keys_sorted());
+    default:
+      return nullptr;
+  }
+}
+
 // For a `tag`, the elements of every list may be null: see type_tag.
 arrow::FieldVector fields_without_dictionaries(const arrow::DataType& type, bool tag) {
   const bool list = type.id() != arrow::Type::STRUCT && type.id() != arrow::Type::MAP;
@@ -83,26 +106,7 @@ arrow::FieldVector fields_without_dictionaries(const arrow::DataType& type, bool
 // second file was refused as holding another type; once the dictionary was
 // left out, a list of large_string or string_view still was.
 std::shared_ptr<arrow::DataType> nested_without_dictionaries(const arrow::DataType& type, bool tag) {
-  switch (type.id()) {
-    case arrow::Type::LIST:
-      return arrow::list(fields_without_dictionaries(type, tag).front());
-    case arrow::Type::LARGE_LIST:
-      return arrow::large_list(fields_without_dictionaries(type, tag).front());
-    case arrow::Type::FIXED_SIZE_LIST:
-      return arrow::fixed_size_list(fields_without_dictionaries(type, tag).front(),
-                                    static_cast<const arrow::FixedSizeListType&>(type).list_size());
-    case arrow::Type::LIST_VIEW:
-      return arrow::list_view(fields_without_dictionaries(type, tag).front());
-    case arrow::Type::LARGE_LIST_VIEW:
-      return arrow::large_list_view(fields_without_dictionaries(type, tag).front());
-    case arrow::Type::STRUCT:
-      return arrow::struct_(fields_without_dictionaries(type, tag));
-    case arrow::Type::MAP:
-      return std::make_shared<arrow::MapType>(fields_without_dictionaries(type, tag).front(),
-                                              static_cast<const arrow::MapType&>(type).keys_sorted());
-    default:
-      return nullptr;
-  }
+  return with_fields(type, fields_without_dictionaries(type, tag));
 }
 
 std::shared_ptr<arrow::DataType> without_dictionaries(const std::shared_ptr<arrow::DataType>& type, bool tag) {
@@ -1325,13 +1329,15 @@ std::shared_ptr<arrow::ChunkedArray> trim_for_statistics(const std::shared_ptr<a
   return std::make_shared<arrow::ChunkedArray>(std::move(trimmed), column->type());
 }
 
-// A string_view column as large_string, which every kernel and cast read.
-// Parquet's reader gives string_view only for a column whose file stores that
-// type in pages it cannot read as a dictionary, such as delta pages; from
-// dictionary or plain pages the same column comes as a dictionary of string
-// (dictionary_readable). 64-bit offsets hold the bytes of any batch of views.
-// A column inside a list, struct or map keeps its views: no kernel reads one,
-// and the Parquet writer stores views and strings alike.
+std::shared_ptr<arrow::Array> strings_from_nested_views(const std::shared_ptr<arrow::Array>& column,
+                                                        const std::string& name);
+
+// A string_view column as large_string, which every kernel and cast read, and
+// a binary_view column as large_binary. Parquet's reader gives a view only for
+// a column whose file stores that type in pages it cannot read as a
+// dictionary, such as delta pages; from dictionary or plain pages the same
+// column comes as a dictionary of string (dictionary_readable). 64-bit offsets
+// hold the bytes of any batch of views.
 //
 // The conversion works on the buffers. One pass over the views gives every
 // row its end offset, and a null row takes no bytes whatever its view holds.
@@ -1345,8 +1351,9 @@ std::shared_ptr<arrow::ChunkedArray> trim_for_statistics(const std::shared_ptr<a
 // the time it took when each value was appended to a builder, and 262,144
 // rows of 20 such columns in 4 row groups 0.82 of it.
 std::shared_ptr<arrow::Array> strings_from_views(const std::shared_ptr<arrow::Array>& column, const std::string& name) {
-  if (column->type_id() != arrow::Type::STRING_VIEW) return column;
-  const auto& views = static_cast<const arrow::StringViewArray&>(*column);
+  if (column->type()->num_fields() > 0) return strings_from_nested_views(column, name);
+  if (!arrow::is_binary_view_like(column->type_id())) return column;
+  const auto& views = static_cast<const arrow::BinaryViewArray&>(*column);
   const arrow::BinaryViewType::c_type* view = views.raw_values();
   // A view that is not inline names one of the buffers that follow the
   // validity bitmap and the views.
@@ -1397,11 +1404,44 @@ std::shared_ptr<arrow::Array> strings_from_views(const std::shared_ptr<arrow::Ar
     if (!copied.ok()) throw Error(where + ": " + copied.status().ToString());
     bitmap = std::move(*copied);
   }
+  const bool text = column->type_id() == arrow::Type::STRING_VIEW;
   return arrow::MakeArray(
-      arrow::ArrayData::Make(arrow::large_utf8(), rows,
+      arrow::ArrayData::Make(text ? arrow::large_utf8() : arrow::large_binary(), rows,
                              {std::move(bitmap), std::shared_ptr<arrow::Buffer>(std::move(*offsets)),
                               std::shared_ptr<arrow::Buffer>(std::move(*data))},
                              views.null_count()));
+}
+
+// A list, struct or map with the views inside it as strings.
+// REGRESSION: Arrow's writer cannot write a slice of views below a struct that
+// may be null, and it slices a list always and any other column every 1,024
+// rows, so transform_parquet refused such a column.
+std::shared_ptr<arrow::Array> strings_from_nested_views(const std::shared_ptr<arrow::Array>& column,
+                                                        const std::string& name) {
+  const std::shared_ptr<arrow::ArrayData> result = column->data()->Copy();
+  arrow::FieldVector fields = column->type()->fields();
+  for (std::size_t i = 0; i < fields.size(); ++i) {
+    const std::shared_ptr<arrow::Array> child = strings_from_views(arrow::MakeArray(result->child_data[i]), name);
+    result->child_data[i] = child->data();
+    fields[i] = fields[i]->WithType(child->type());
+  }
+  const std::shared_ptr<arrow::DataType> type = with_fields(*column->type(), fields);
+  if (!type || result->child_data == column->data()->child_data) return column;
+  result->type = type;
+  return arrow::MakeArray(result);
+}
+
+// The columns of `schema` without rows. REGRESSION: Arrow's own function for
+// an empty batch cannot make a list or struct that holds an extension type
+// such as a UUID, so a file without rows and an empty row group were refused.
+arrow::ArrayVector empty_columns(const arrow::Schema& schema, const std::string& where) {
+  arrow::ArrayVector columns;
+  for (const std::shared_ptr<arrow::Field>& field : schema.fields()) {
+    auto empty = arrow::MakeArrayOfNull(field->type(), 0);
+    if (!empty.ok()) throw Error(where + ": " + empty.status().ToString());
+    columns.push_back(*empty);
+  }
+  return columns;
 }
 
 }  // namespace
@@ -1628,9 +1668,8 @@ class ParquetSource::Reader final : public TaskReader {
                   std::to_string(stated));
     }
     if (!emitted) {
-      auto empty = arrow::RecordBatch::MakeEmpty((*stream)->schema());
-      if (!empty.ok()) throw Error(where + ": " + empty.status().ToString());
-      consume(batch_from_arrow(**empty));
+      const std::shared_ptr<arrow::Schema> schema = (*stream)->schema();
+      consume(batch_from_arrow(*arrow::RecordBatch::Make(schema, 0, empty_columns(*schema, where))));
     }
   }
 
@@ -2090,13 +2129,7 @@ std::string PartWriter::finish() {
                   std::to_string(state.expected_rows));
     }
     if (state.rows == 0) {
-      arrow::ArrayVector arrays;
-      for (const auto& field : state.schema->fields()) {
-        auto empty = arrow::MakeEmptyArray(field->type());
-        if (!empty.ok()) throw Error(state.path + ": " + empty.status().ToString());
-        arrays.push_back(*empty);
-      }
-      const auto table = arrow::Table::Make(state.schema, arrays, 0);
+      const auto table = arrow::Table::Make(state.schema, empty_columns(*state.schema, state.path), 0);
       const auto status = state.writer->WriteTable(*table, 1);
       if (!status.ok()) throw Error(state.path + ": " + status.ToString());
     }

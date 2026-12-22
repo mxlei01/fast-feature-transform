@@ -782,6 +782,53 @@ def test_a_required_view_of_a_struct_that_may_be_null_passes_through(tmp_path: P
     assert pq.read_table(parts).to_pydict() == table.to_pydict()
 
 
+@pytest.mark.parametrize("view", [pa.string_view(), pa.binary_view()], ids=str)
+def test_views_inside_a_struct_or_a_list_of_structs_pass_through(tmp_path: Path, view: pa.DataType) -> None:
+    # REGRESSION: delta pages give views, and Arrow's writer cannot write a
+    # slice of views below a struct that may be null. It slices a list always,
+    # and any other column every 1,024 rows. The part was refused.
+    def schema(text: pa.DataType) -> pa.Schema:
+        guest: pa.DataType = pa.struct([pa.field("name", text), pa.field("city", text, nullable=False)])
+        return pa.schema([("guest", guest), ("party", pa.list_(guest)), ("rooms", pa.map_(text, guest))])
+
+    guests: list[dict[str, bytes | None] | None] = [
+        None if i % 9 == 4 else {"name": None if i % 5 == 1 else b"%d" % i, "city": b"Oslo"} for i in range(3_000)
+    ]
+    columns: dict[str, list[Any]] = {
+        "guest": guests,
+        "party": [None if i % 7 == 2 else [guest, None] for i, guest in enumerate(guests)],
+        "rooms": [[(b"first", guest)] for guest in guests],
+    }
+    table: pa.Table = pa.table(columns, schema(pa.string() if view == pa.string_view() else pa.binary()))
+    # PyArrow cannot write such views either. The file holds strings, and its
+    # Arrow schema says that they were views.
+    source: Path = tmp_path / "in.parquet"
+    with pq.ParquetWriter(
+        source, table.schema, store_schema=False, use_dictionary=False, column_encoding="DELTA_BYTE_ARRAY"
+    ) as writer:
+        writer.write_table(table)
+        writer.add_key_value_metadata({"ARROW:schema": base64.b64encode(schema(view).serialize())})
+    assert pq.read_schema(source).equals(schema(view))
+    parts: list[Path] = Select(list(columns)).fit([source]).transform_parquet([source], output_dir=tmp_path / "out")
+    assert pq.read_table(parts).to_pydict() == table.to_pydict()
+
+
+@pytest.mark.parametrize("groups", [(0,), (2, 0)], ids=["no rows", "an empty row group"])
+def test_a_uuid_inside_a_struct_or_a_list_passes_through_without_rows(tmp_path: Path, groups: tuple[int, ...]) -> None:
+    # REGRESSION: Arrow's own function for an empty batch cannot make a list or
+    # a struct that holds an extension type, and the file was refused.
+    ids: pa.Array = pa.ExtensionArray.from_storage(pa.uuid(), pa.array([b"0123456789abcdef", None], pa.binary(16)))
+    table: pa.Table = pa.table(
+        {"user": pa.StructArray.from_arrays([ids], ["id"]), "users": pa.ListArray.from_arrays([0, 1, 2], ids)}
+    )
+    source: Path = tmp_path / "in.parquet"
+    with pq.ParquetWriter(source, table.schema) as writer:
+        for rows in groups:
+            writer.write_table(table.slice(0, rows))
+    parts: list[Path] = Select(["user", "users"]).fit([source]).transform_parquet([source], output_dir=tmp_path / "out")
+    assert pq.read_table(parts).to_pydict() == table.slice(0, sum(groups)).to_pydict()
+
+
 @pytest.mark.parametrize("nullable", [True, False], ids=["may be null", "required"])
 def test_a_part_stores_each_long_string_of_a_struct_once(tmp_path: Path, *, nullable: bool) -> None:
     # Arrow's writer gives up a dictionary of its own past 1 MiB and stores
