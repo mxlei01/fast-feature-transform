@@ -12,6 +12,7 @@ from typing import Any
 
 import numpy as np
 import pyarrow as pa
+import pyarrow.compute as pc
 import pyarrow.parquet as pq
 import pytest
 from pyarrow.parquet import encryption
@@ -308,17 +309,7 @@ def test_part_numbers_have_the_width_of_the_last_one_at_100000_and_100001_parts(
 
 def test_output_statistics_use_only_values_in_the_row_group(tmp_path: Path) -> None:
     values = ["a"] + ["z" if i % 2 else None for i in range(1, 65_636)]
-    # REGRESSION: a row whose struct is null counted as a value of a string
-    # that may not be null itself, so its statistics had no nulls.
-    guest = pa.struct([pa.field("s", pa.string(), nullable=False)])
-    table = pa.table(
-        {
-            "s": values,
-            "tags": [[value] for value in values],
-            "pair": [{"s": value} for value in values],
-            "guest": pa.array([None if value is None else {"s": value} for value in values], guest),
-        }
-    )
+    table = pa.table({"s": values, "tags": [[value] for value in values], "pair": [{"s": value} for value in values]})
     source = write_parquet(tmp_path / "input.parquet", table)
     parts = Select(columns=table.column_names).fit([source]).transform_parquet([source], output_dir=tmp_path / "out")
     file = pq.ParquetFile(parts[0])
@@ -329,6 +320,29 @@ def test_output_statistics_use_only_values_in_the_row_group(tmp_path: Path) -> N
         for leaf in range(table.num_columns):
             stats = file.metadata.row_group(group).column(leaf).statistics
             assert (stats.min, stats.max, stats.null_count) == (min(nonnull), max(nonnull), column.null_count)
+
+
+@pytest.mark.parametrize("encoding", ["RLE_DICTIONARY", "DELTA_BYTE_ARRAY"])
+def test_the_statistics_of_a_part_do_not_hide_a_null_struct_from_a_reader(tmp_path: Path, encoding: str) -> None:
+    # REGRESSION: Arrow counts a row whose struct is null as a value of a
+    # string that may not be null itself when it writes a dictionary. The part
+    # said that no name was missing, and a reader skipped it.
+    guest: pa.DataType = pa.struct([pa.field("name", pa.string(), nullable=False), ("city", pa.string())])
+    guests: list[dict[str, str | None] | None] = [{"name": "Bo", "city": "Oslo"}, None, {"name": "Cy", "city": None}]
+    table: pa.Table = pa.table({"guest": pa.array(guests, guest)})
+    delta: dict[str, str] | None = None if encoding == "RLE_DICTIONARY" else {"guest.name": encoding}
+    source: str = write_parquet(
+        tmp_path / "in.parquet", table, use_dictionary=["guest.city"] if delta else True, column_encoding=delta
+    )
+    parts: list[Path] = Select(["guest"]).fit([source]).transform_parquet([source], output_dir=tmp_path / "out")
+    found: pa.Table = pq.read_table(parts, filters=pc.field("guest", "name").is_null())
+    assert found.to_pydict() == {"guest": [None]}
+    name, city = (pq.ParquetFile(parts[0]).metadata.row_group(0).column(leaf).statistics for leaf in range(2))
+    assert (city.min, city.max, city.null_count) == ("Oslo", "Oslo", 2)
+    if delta is None:
+        assert name is None
+    else:  # read as plain text, which Arrow counts right
+        assert (name.min, name.max, name.null_count) == ("Bo", "Cy", 1)
 
 
 def test_transform_parquet_refuses_a_source_inside_the_output_dir(tmp_path: Path) -> None:
@@ -753,6 +767,33 @@ def test_a_required_string_of_a_struct_that_is_null_in_a_whole_batch_passes_thro
         Select(table.column_names).fit([source]).transform_parquet([source], output_dir=tmp_path / "out")
     )
     assert pq.read_table(parts).to_pydict() == table.to_pydict()
+
+
+@pytest.mark.parametrize("text", [pa.string_view(), pa.binary_view()], ids=str)
+def test_a_required_view_of_a_struct_that_may_be_null_passes_through(tmp_path: Path, text: pa.DataType) -> None:
+    # Arrow's writer splits a column into batches of 1,024 values, and cannot
+    # split views below a null struct. They reach it as a dictionary.
+    guest: pa.DataType = pa.struct([pa.field("name", text, nullable=False)])
+    guests: list[dict[str, bytes] | None] = [None if i % 7 == 3 else {"name": b"%d" % (i % 50)} for i in range(5_000)]
+    table: pa.Table = pa.table({"guest": pa.array(guests, guest)})
+    source: str = write_parquet(tmp_path / "in.parquet", table, write_batch_size=len(guests))
+    assert pq.read_schema(source).equals(table.schema)
+    parts: list[Path] = Select(["guest"]).fit([source]).transform_parquet([source], output_dir=tmp_path / "out")
+    assert pq.read_table(parts).to_pydict() == table.to_pydict()
+
+
+@pytest.mark.parametrize("nullable", [True, False], ids=["may be null", "required"])
+def test_a_part_stores_each_long_string_of_a_struct_once(tmp_path: Path, *, nullable: bool) -> None:
+    # Arrow's writer gives up a dictionary of its own past 1 MiB and stores
+    # every row's string. One that it is handed, it keeps whatever its size.
+    guest: pa.DataType = pa.struct([pa.field("bio", pa.string(), nullable=nullable)])
+    bios: list[str] = [f"{i:04}" * 500 for i in range(600)]
+    guests: list[dict[str, str] | None] = [None if i % 7 == 3 else {"bio": bios[i % 600]} for i in range(4_800)]
+    source: str = write_parquet(
+        tmp_path / "in.parquet", pa.table({"guest": pa.array(guests, guest)}), dictionary_pagesize_limit=1 << 30
+    )
+    (part,) = Select(["guest"]).fit([source]).transform_parquet([source], output_dir=tmp_path / "out")
+    assert pq.read_metadata(part).row_group(0).column(0).total_uncompressed_size < 1.1 * sum(map(len, bios))
 
 
 @pytest.mark.parametrize("leaf", [pa.large_string(), pa.string_view()], ids=str)

@@ -179,29 +179,12 @@ std::shared_ptr<arrow::io::RandomAccessFile> open_file(const std::string& path) 
   return *input;
 }
 
-// Whether rows of `leaf` can lack a value although it may not be null itself:
-// a struct above it, with no list between them, may be null.
-bool below_nullable_struct(const parquet::ColumnDescriptor& leaf) {
-  const parquet::schema::Node* node = leaf.schema_node().get();
-  if (!node->is_required()) return false;
-  for (node = node->parent(); node != nullptr && !node->is_repeated(); node = node->parent()) {
-    if (node->is_optional()) return true;
-  }
-  return false;
-}
-
 // Parquet's dictionary reader folds plain and dictionary pages into an Arrow
 // dictionary but cannot decode the delta and byte-stream-split encodings, so
 // a column using any of those is decoded as plain strings instead.
-// REGRESSION: so is a required string of a struct that may be null. Arrow
-// gives such a leaf no null bitmap, so a row below a null struct holds an
-// index like any other. A batch without a value came with an empty
-// dictionary, and check_dictionary_indices refused the file as corrupt.
-// Arrow's writer took those rows for values too: a part's statistics counted
-// no nulls and could name a string that no row of the row group holds.
 bool dictionary_readable(const parquet::FileMetaData& metadata, int column) {
   const parquet::ColumnDescriptor& leaf = *metadata.schema()->Column(column);
-  if (leaf.physical_type() != parquet::Type::BYTE_ARRAY || below_nullable_struct(leaf)) return false;
+  if (leaf.physical_type() != parquet::Type::BYTE_ARRAY) return false;
   try {
     for (int group = 0; group < metadata.num_row_groups(); ++group) {
       // Named so the metadata objects outlive the loop: encodings() returns a
@@ -359,10 +342,17 @@ void require_parquet(const std::string& path) {
 // settles almost every batch in a tenth of the time Arrow's check takes. Null
 // slots count in that maximum, and Parquet leaves zeros there; when the
 // maximum is out of range, Arrow's check, which skips null slots, decides.
-void check_dictionary_indices(const arrow::ArrayData& column, const std::string& where, const std::string& name) {
+//
+// REGRESSION: a string that may not be null has no null slots, so its row in
+// a null struct holds index 0 like any other row. In a batch where every
+// struct is null (`absent`) the dictionary can be empty, and a valid file was
+// refused as corrupt. Index 0 needs no entry there.
+void check_dictionary_indices(const arrow::ArrayData& column, bool absent, const std::string& where,
+                              const std::string& name) {
   const auto& dictionary = static_cast<const arrow::DictionaryType&>(storage_type(*column.type));
   const arrow::DataType& index_type = *dictionary.index_type();
-  const auto entries = static_cast<uint64_t>(column.dictionary->length);
+  auto entries = static_cast<uint64_t>(column.dictionary->length);
+  if (absent && entries == 0) entries = 1;
   if (index_type.id() == arrow::Type::INT32) {
     const int32_t* values = column.GetValues<int32_t>(1);
     uint32_t largest = 0;
@@ -1625,7 +1615,7 @@ class ParquetSource::Reader final : public TaskReader {
       std::size_t leaf = 0;
       for (int i = 0; i < batch->num_columns(); ++i) {
         const std::string& name = batch->schema()->field(i)->name();
-        check_dictionaries(*batch->column_data(i), leaf, file, task.row_group, where, name);
+        check_dictionaries(*batch->column_data(i), false, leaf, file, task.row_group, where, name);
       }
       emitted = true;
       consume(batch_from_arrow(*batch));
@@ -1648,12 +1638,18 @@ class ParquetSource::Reader final : public TaskReader {
   // Checks each leaf of `column` read as a dictionary against the dictionary
   // page of its chunk (see DictionaryChunk). A batch's arrays without
   // children are the leaves read, in the order of `leaves_`; `leaf` counts
-  // those visited so far.
-  void check_dictionaries(const arrow::ArrayData& column, std::size_t& leaf, const File& file, int row_group,
-                          const std::string& where, const std::string& name) {
+  // those visited so far. `absent` says that the struct that holds `column`
+  // is null in every row, and that `column` may not be null itself. Arrow
+  // takes the nulls of a struct from one of its fields, and in a corrupt file
+  // another field can hold values all the same.
+  void check_dictionaries(const arrow::ArrayData& column, bool absent, std::size_t& leaf, const File& file,
+                          int row_group, const std::string& where, const std::string& name) {
     if (!column.child_data.empty()) {
-      for (const std::shared_ptr<arrow::ArrayData>& child : column.child_data) {
-        check_dictionaries(*child, leaf, file, row_group, where, name);
+      const arrow::DataType& type = storage_type(*column.type);
+      const bool all_null = type.id() == arrow::Type::STRUCT && (absent || column.GetNullCount() == column.length);
+      for (std::size_t i = 0; i < column.child_data.size(); ++i) {
+        const bool required = !type.field(static_cast<int>(i))->nullable();
+        check_dictionaries(*column.child_data[i], all_null && required, leaf, file, row_group, where, name);
       }
       return;
     }
@@ -1687,7 +1683,7 @@ class ParquetSource::Reader final : public TaskReader {
         chunk.settled = true;
       }
     }
-    check_dictionary_indices(column, where, name);
+    check_dictionary_indices(column, absent, where, name);
   }
 
   // Arrow's reader does not name the column of a page it cannot decode, so
@@ -1815,6 +1811,24 @@ bool holds_duration(const std::shared_ptr<arrow::Field>& field) {
   }
   const auto& children = type.fields();
   return std::any_of(children.begin(), children.end(), holds_duration);
+}
+
+// The types of the Parquet leaves of a column of type `type`, in order.
+void collect_leaf_types(const arrow::DataType& type, std::vector<arrow::Type::type>& out) {
+  const arrow::DataType& storage = storage_type(type);
+  if (storage.num_fields() == 0) out.push_back(storage.id());
+  for (const std::shared_ptr<arrow::Field>& child : storage.fields()) collect_leaf_types(*child->type(), out);
+}
+
+// Whether rows of `leaf` can lack a value although it may not be null itself:
+// a struct above it, with no list between them, may be null.
+bool below_nullable_struct(const parquet::ColumnDescriptor& leaf) {
+  const parquet::schema::Node* node = leaf.schema_node().get();
+  if (!node->is_required()) return false;
+  for (node = node->parent(); node != nullptr && !node->is_repeated(); node = node->parent()) {
+    if (node->is_optional()) return true;
+  }
+  return false;
 }
 
 // Whether every dictionary index in `data` lies inside its dictionary, the
@@ -2004,12 +2018,22 @@ void PartWriter::append(const Batch& batch) {
       std::shared_ptr<parquet::SchemaDescriptor> leaves;
       status = parquet::arrow::ToParquetSchema(state.schema.get(), *parquet::default_writer_properties(), &leaves);
       if (!status.ok()) throw Error(state.path + ": " + status.ToString());
+      std::vector<arrow::Type::type> types;
+      for (const std::shared_ptr<arrow::Field>& column : columns) collect_leaf_types(*column->type(), types);
       for (int i = 0; i < leaves->num_columns(); ++i) {
         const parquet::ColumnDescriptor& leaf = *leaves->Column(i);
         const auto& logical = leaf.logical_type();
         if (leaf.physical_type() == parquet::Type::FLOAT || leaf.physical_type() == parquet::Type::DOUBLE ||
             (logical && logical->is_float16())) {
           properties.disable_dictionary(leaf.path());
+        }
+        // REGRESSION: a leaf that may not be null has no null bitmap, and in
+        // the statistics of a dictionary Arrow 26 counts a row below a null
+        // struct as a value (Arrow 27 does not). A part said that a string
+        // is never missing, so a reader that looked for the rows without it
+        // skipped them. Such a leaf has no statistics now.
+        if (types.at(static_cast<std::size_t>(i)) == arrow::Type::DICTIONARY && below_nullable_struct(leaf)) {
+          properties.disable_statistics(leaf.path());
         }
       }
       auto file = arrow::io::FileOutputStream::Open(state.temp);
