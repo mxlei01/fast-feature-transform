@@ -820,6 +820,10 @@ void FittedPipeline::save(const std::string& dir) const {
   // The cleanup used to run after a failed open too, and removed such a
   // directory when it was empty.
   bool opened = false;
+  // REGRESSION: a leftover temporary is removed rather than written over. As
+  // a link to the published manifest, it let the open below empty that
+  // manifest. unlink never removes a directory.
+  ::unlink(temp.c_str());
   try {
     std::ofstream file(temp);
     if (!file) throw Error(temp + ": cannot write");
