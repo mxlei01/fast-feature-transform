@@ -2482,22 +2482,17 @@ class _WatchedLock:
             waited: Set when a thread has to wait for the lock.
 
         """
-        self._lock: threading.Lock = threading.Lock()
+        self._lock: threading.RLock = threading.RLock()
         self._waited: threading.Event = waited
 
-    def __enter__(self) -> None:
+    def acquire(self) -> None:
         """Take the lock, setting the event first when another thread holds it."""
         if not self._lock.acquire(blocking=False):
             self._waited.set()
             self._lock.acquire()
 
-    def __exit__(self, *exc_info: object) -> None:
-        """Release the lock.
-
-        Args:
-            *exc_info: The exception that left the block, if any.
-
-        """
+    def release(self) -> None:
+        """Release the lock."""
         self._lock.release()
 
 
@@ -2847,54 +2842,86 @@ def test_a_fit_that_starts_while_the_setter_assigns_waits_and_runs_the_new_steps
     _assert_runs_the_steps_it_lists(pipeline, 10.0)
 
 
-class _EndsAHeldFitWhenReadAgain:
-    """Stands in for the fits a pipeline holds: none runs, and the second read lets a held fit end first.
-
-    The steps setter reads the fits twice, before it reads the new steps
-    and again under the bind lock.
-    """
-
-    def __init__(self, fit: _HeldFit) -> None:
-        """Hold the fit, unread.
-
-        Args:
-            fit: The fit to end at the second read.
-
-        """
-        self._fit: _HeldFit = fit
-        self._reads: int = 0
-
-    @property
-    def running(self) -> bool:
-        """Read as ended; at the second read, after the held fit has bound its tree and ended.
-
-        Returns:
-            False.
-
-        """
-        self._reads += 1
-        if self._reads == 2:
-            self._fit.finish()
-        return False
-
-
-def test_an_assignment_raises_when_a_fit_binds_the_pipeline_and_ends_while_the_setter_checks(
+def test_a_fit_binds_a_nested_pipeline_after_a_first_use_of_it_that_is_still_loading(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    # The setter reads the fits of a pipeline before its binding. A fit
-    # binds a nested pipeline without the lock of that pipeline, which the
-    # setter holds for its second check, and then ends. A setter that reads
-    # the binding before the fits sees no binding and no fit that runs, and
-    # takes the steps, which the pipeline then lists while it runs the plan
-    # compiled from the old ones.
-    nested: Pipeline = Pipeline([("scale", MinMaxScaler(columns=["x"]))])
+    # REGRESSION: the first use of an unpickled pipeline loads its fit and
+    # binds it under the lock of that pipeline. A fit of a pipeline that holds
+    # it bound the new fit without that lock, so the loaded one could be bound
+    # last: the nested pipeline and its steps then kept the old fit.
+    first, second = _two_files(tmp_path)
+    fitted: Pipeline = Pipeline([("u", LabelEncoder(columns=["u"]))]).fit([first], threads=1)
+    nested: Pipeline = pickle.loads(pickle.dumps(fitted))
     root: Pipeline = Pipeline([("nested", nested)])
-    with _HeldFit(monkeypatch, root, _scaled_file(tmp_path)) as fit:
-        fit.start()
-        vars(nested)["_fits"] = (_EndsAHeldFitWhenReadAgain(fit),)
-        with pytest.raises(RuntimeError, match="^Pipeline is already fitted"):
-            nested.steps = _new_steps()
-    _assert_runs_the_steps_it_lists(root, 1.0)
+    waited: threading.Event = threading.Event()
+    bind: Callable[..., Any] = Pipeline._bind_stages
+    with _HeldFit(monkeypatch, root, second) as fit:
+        fit.start()  # it has read the steps of the nested pipeline
+        vars(nested)["_bind_lock"] = _WatchedLock(waited)
+
+        def end_the_fit() -> None:
+            fit.finish()
+            waited.set()
+
+        def bind_the_loaded_fit(pipeline: Pipeline, *args: Any, **kwargs: Any) -> Any:
+            monkeypatch.setattr(Pipeline, "_bind_stages", bind)
+            threading.Thread(target=end_the_fit, daemon=True).start()
+            assert waited.wait(_WAIT)  # the fit waits for the lock, or has ended
+            return bind(pipeline, *args, **kwargs)
+
+        monkeypatch.setattr(Pipeline, "_bind_stages", bind_the_loaded_fit)
+        nested._ensure_bound()
+    encoder = nested["u"]
+    assert isinstance(encoder, LabelEncoder)
+    assert encoder.label_maps_ == {"u": {"b": 1, "c": 2}}
+
+
+@pytest.mark.parametrize("nested", [False, True])
+@pytest.mark.parametrize("alone", [False, True])
+def test_the_first_use_of_an_unpickled_pipeline_leaves_a_newer_fit_of_its_step(
+    tmp_path: Path, nested: bool, alone: bool
+) -> None:
+    # REGRESSION: a step unpickled together with its pipeline can be fitted
+    # again, on its own or in another pipeline, before the pipeline is used.
+    # That first use loads the fit the pipeline was pickled with and binds
+    # its steps. It put the older fit over the newer one, and a step fitted
+    # on its own then raised that it was a step of a larger pipeline.
+    first, second = _two_files(tmp_path)
+    encoder: LabelEncoder = LabelEncoder(columns=["u"])
+    step: LabelEncoder | Pipeline = Pipeline([("u", encoder)]) if nested else encoder
+    root: Pipeline = Pipeline([("step", step)]).fit([first], threads=1)
+    root, step, encoder = pickle.loads(pickle.dumps((root, step, encoder)))
+    fitted: LabelEncoder | Pipeline = step if alone else Pipeline([("other", step)])
+    fitted.fit([second], threads=1)
+    assert root.transform_dict({"u": "b"}) == {"u": 2}
+    assert fitted.transform_dict({"u": "b"}) == {"u": 1}
+    assert encoder.label_maps_ == {"u": {"b": 1, "c": 2}}
+
+
+def test_overlapping_fits_of_a_repeated_step_leave_the_steps_of_the_one_that_ends_last(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # REGRESSION: a fit gives the second occurrence of a step a copy. Here the
+    # last fit reads the copy of the fit before it, so it makes none, and the
+    # first fit ends in between and stores a copy of its own. The pipeline
+    # kept that copy, which reported the first fit while the pipeline ran the
+    # last one.
+    paths: list[Path] = [tmp_path / f"{number}.parquet" for number in range(3)]
+    for number, path in enumerate(paths):
+        pq.write_table(pa.table({"x": [10.0 * number, 10.0 * number + 2.0]}), path)
+    scaler: StandardScaler = StandardScaler(["x"], with_mean=False)
+    pipeline: Pipeline = Pipeline([("first", scaler), ("second", scaler)])
+    with _HeldFit(monkeypatch, pipeline, paths[0]) as longest:
+        longest.start()
+        with _HeldFit(monkeypatch, pipeline, paths[1]) as fit:
+            fit.start()
+        with _HeldFit(monkeypatch, pipeline, paths[2]) as last:
+            last.start()
+            longest.finish()
+    runs: dict[str, Any] = json.loads(pipeline.stages_state())
+    for name, step in pipeline.steps:
+        assert isinstance(step, StandardScaler)
+        assert step.mean_ == runs[name]["means"] == {"x": 21.0}
 
 
 class _UnreadableScaler(MinMaxScaler):
@@ -2943,33 +2970,47 @@ def test_a_pipeline_keeps_the_fits_that_ended_only_until_a_fit_reads_it_again(tm
     assert [fit.running for fit in nested._fits] == [False]
 
 
-# Each instruction of Pipeline.fit itself, not of the functions it calls,
-# gets a KeyboardInterrupt in turn, on a fit that raises EngineError (a
-# missing column) and on one that returns, each of a new tree of two
-# pipelines. An INSTRUCTION callback of sys.monitoring marks a SIGINT
+# Each instruction that a call runs in Pipeline.fit and in the functions that
+# take a pipeline's lock or bind its steps gets a KeyboardInterrupt in turn.
+# The call is a fit that raises EngineError (a missing column), one that
+# returns, or the first use of an unpickled pipeline, each of a new tree of
+# two pipelines. An INSTRUCTION callback of sys.monitoring marks a SIGINT
 # pending right before the instruction: interrupt_main runs inside a for
 # loop's own iteration, where the interpreter does not check for a signal,
 # and the loop ends without a backward jump, which would. The interrupt then
 # lands where the interpreter next checks, as a SIGINT that arrives at that
 # instruction does, and never in the callback. A pending interrupt lands, at
-# the latest, in a call the child makes once fit has returned or raised. The
-# child prints, for each instruction the fit runs, whether the interrupt
-# landed in the fit or after it, and what an assignment of new steps to the
-# root and to the nested pipeline does then.
-_FIT_INTERRUPTED_CHILD: str = """
+# the latest, in a call the child makes once the call has returned or raised.
+# The child prints, for each instruction, the function it is in, whether the
+# interrupt landed in the call or after it, and what the root and the nested
+# pipeline do then: an assignment of new steps after a fit, and an answer for
+# a record after a first use.
+_INTERRUPTED_CHILD: str = """
 import _thread
 import json
+import pickle
 import signal
 import sys
 
 from fast_feature_transform import MinMaxScaler, Pipeline
+from fast_feature_transform.pipeline import _holding
 
 path = sys.argv[1]
 signal.signal(signal.SIGINT, signal.default_int_handler)
 monitoring = sys.monitoring
 tool = monitoring.DEBUGGER_ID
-code = Pipeline.fit.__code__
 monitoring.use_tool_id(tool, "interrupts")
+functions = [Pipeline.fit, Pipeline._to_tree, Pipeline._adopt, Pipeline._bind_stages, Pipeline._ensure_bound, _holding]
+codes = {}
+for function in functions:
+    code = function.__code__
+    for inner in (code, *(constant for constant in code.co_consts if isinstance(constant, type(code)))):
+        codes[inner] = function.__name__
+
+
+def watch(events):
+    for code in codes:
+        monitoring.set_local_events(tool, code, events)
 
 
 def set_an_interrupt_pending():
@@ -2981,9 +3022,7 @@ def interrupt_lands_here():
     pass
 
 
-def answer(pipeline):
-    if pipeline._bind_lock.locked():
-        return "its lock is held"
+def take_new_steps(pipeline):
     try:
         pipeline.steps = [("scale", MinMaxScaler(columns=["x"]))]
     except RuntimeError as error:
@@ -2991,68 +3030,93 @@ def answer(pipeline):
     return "takes new steps"
 
 
-def fit(column, offset):
+def answer_a_record(pipeline):
+    try:
+        return pipeline.transform_dict({"x": 4.0})
+    except RuntimeError as error:
+        return str(error).partition(";")[0]
+
+
+def new_tree(column):
     nested = Pipeline([("scale", MinMaxScaler(columns=[column]))])
-    root = Pipeline([("nested", nested), ("last", MinMaxScaler(columns=["x"]))])
+    return Pipeline([("nested", nested), ("last", MinMaxScaler(columns=["x"]))])
+
+
+def run(kind, number):
+    root = pickle.loads(fitted) if kind == "first use" else new_tree(kind)
+    nested = root._steps[0][1]
     ran = []
 
     def before(executing, at):
-        if offset is None:
-            ran.append(at)
-        elif at == offset and not ran:
-            ran.append(at)
-            monitoring.set_local_events(tool, code, 0)
+        ran.append(codes[executing])
+        if len(ran) == number:
+            watch(0)
             set_an_interrupt_pending()
 
     monitoring.register_callback(tool, monitoring.events.INSTRUCTION, before)
-    monitoring.set_local_events(tool, code, monitoring.events.INSTRUCTION)
+    watch(monitoring.events.INSTRUCTION)
     landed = None
     try:
         try:
-            root.fit([path], threads=1)
+            if kind == "first use":
+                root.transform_dict({"x": 4.0})
+            else:
+                root.fit([path], threads=1)
         except KeyboardInterrupt:
-            landed = "in the fit"
+            landed = "in the call"
         except Exception:
             pass
         interrupt_lands_here()
     except KeyboardInterrupt:
-        landed = "after the fit"
-    monitoring.set_local_events(tool, code, 0)
-    return ran, landed, [answer(root), answer(nested)]
+        landed = "after the call"
+    watch(0)
+    if root._bind_lock.locked() or nested._bind_lock.locked():
+        return ran, landed, ["a lock is held"]
+    check = answer_a_record if kind == "first use" else take_new_steps
+    return ran, landed, [check(root), check(nested)]
 
 
+fitted = pickle.dumps(new_tree("x").fit([path], threads=1))
 results = {}
-for column in ("missing", "x"):
-    ran, _, _ = fit(column, None)
-    results[column] = [[offset, *fit(column, offset)[1:]] for offset in sorted(set(ran))]
+for kind in ("missing", "x", "first use"):
+    results[kind] = []
+    for number in range(1, len(run(kind, None)[0]) + 1):
+        ran, landed, then = run(kind, number)
+        results[kind].append([ran[-1], landed, then])
 print(json.dumps(results))
 """
 
 
-def test_an_interrupt_at_each_instruction_of_pipeline_fit_leaves_every_pipeline_fitted_or_taking_new_steps(
+def test_an_interrupt_at_each_instruction_that_takes_a_lock_or_binds_leaves_every_pipeline_usable(
     tmp_path: Path,
 ) -> None:
-    # REGRESSION: a KeyboardInterrupt that arrives at any instruction of
-    # Pipeline.fit itself, its end included, leaves each pipeline of the tree
-    # fitted, or taking new steps. A fit used to give a count back to each
-    # pipeline it had read, under that pipeline's lock, as it returned or
-    # raised, and an interrupt there left a pipeline refusing new steps as
-    # being fitted, or its lock held, for good.
-    command: list[str] = [sys.executable, "-c", _FIT_INTERRUPTED_CHILD, str(_scaled_file(tmp_path))]
-    child = subprocess.run(command, capture_output=True, text=True, cwd=tmp_path, timeout=60, check=False)  # nosec B603
+    # REGRESSION: a KeyboardInterrupt that arrives at any instruction of a fit
+    # or a first use leaves no lock held, and each pipeline of the tree
+    # fitted, or taking new steps. An interrupt that landed right after
+    # "with lock" had taken the lock left it held for good, and the next fit
+    # or first use waited forever. A fit also used to give a count back to
+    # each pipeline it had read as it returned or raised, and an interrupt
+    # there left a pipeline refusing new steps as being fitted.
+    command: list[str] = [sys.executable, "-c", _INTERRUPTED_CHILD, str(_scaled_file(tmp_path))]
+    child = subprocess.run(command, capture_output=True, text=True, cwd=tmp_path, timeout=120, check=False)  # nosec B603
     assert child.returncode == 0, child.stderr
     results: dict[str, list[list[Any]]] = json.loads(child.stdout)
     unfitted: list[str] = ["takes new steps", "takes new steps"]
     fitted: list[str] = ["Pipeline is already fitted", "Pipeline is already fitted"]
-    # The fit that raises leaves both pipelines unfitted, and the one that
-    # returns leaves both fitted when the interrupt lands after the bind.
+    # A bind that is interrupted can have bound the nested pipeline only.
+    half: list[str] = ["takes new steps", "Pipeline is already fitted"]
     assert [row for row in results["missing"] if row[1] is None or row[2] != unfitted] == []
-    assert [row for row in results["x"] if row[1] is None or row[2] not in (unfitted, fitted)] == []
-    # The interrupts landed both in the fit and after it, and the fit that
-    # returns was interrupted both before and after it bound the tree.
-    assert {row[1] for row in results["missing"]} == {"in the fit", "after the fit"}
-    assert {row[1] for row in results["x"]} == {"in the fit", "after the fit"}
-    assert {tuple(row[2]) for row in results["x"]} == {tuple(unfitted), tuple(fitted)}
+    assert [row for row in results["x"] if row[1] is None or row[2] not in (unfitted, half, fitted)] == []
+    assert [row for row in results["x"] if row[0] == "fit" and row[2] == half] == []
+    assert {tuple(row[2]) for row in results["x"]} == {tuple(unfitted), tuple(half), tuple(fitted)}
+    # The next use loads the fit that an interrupted first use did not bind.
+    used: list[Any] = [{"x": 1.0}, "Pipeline 'nested' is a step of a larger pipeline"]
+    assert [row for row in results["first use"] if row[1] is None or row[2] != used] == []
+    # Each function ran, and the interrupts landed both in the fit and after it.
+    assert {row[0] for row in results["x"]} == {"fit", "_to_tree", "_adopt", "_bind_stages", "_holding"}
+    assert {row[0] for row in results["first use"]} == {"_ensure_bound", "_bind_stages", "_holding"}
+    for kind in ("missing", "x"):
+        assert {row[1] for row in results[kind]} == {"in the call", "after the call"}
 
 
 _DUPLICATES: dict[str, Callable[[Pipeline], Pipeline]] = {
