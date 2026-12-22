@@ -668,6 +668,16 @@ TEST_CASE("a nested column's tag names its type and not the dictionaries its str
   REQUIRE(tag(arrow::large_list(element(words))) != tag(arrow::list(element(words))));
   REQUIRE(tag(arrow::large_list(element(arrow::large_utf8()))) != tag(arrow::list(element(arrow::large_utf8()))));
   REQUIRE(tag(arrow::list(arrow::field("item", words))) == "list<item: string>");
+  // Whether a list's elements may be null is left out at every depth, and
+  // whether a struct's field may be is not.
+  const auto required = [](const std::string& name, const std::shared_ptr<arrow::DataType>& type) {
+    return arrow::field(name, type, false);
+  };
+  const auto numbers = arrow::list(required("element", arrow::float32()));
+  REQUIRE(tag(numbers) == "list<element: float>");
+  REQUIRE(tag(arrow::large_list(required("element", numbers))) == "large_list<element: list<element: float>>");
+  REQUIRE(tag(arrow::struct_({required("a", numbers)})) == "struct<a: list<element: float> not null>");
+  REQUIRE(tag(arrow::map(arrow::utf8(), numbers)) == "map<string, list<element: float>>");
   // A column that is a dictionary itself, and a vector of them, were already
   // named by their values; a column of strings of any layout is utf8.
   REQUIRE(tag(words) == "utf8");

@@ -5,6 +5,7 @@ import itertools
 import json
 import os
 import resource
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
@@ -15,7 +16,7 @@ import pytest
 from pyarrow.parquet import encryption
 
 from fast_feature_transform import EngineError
-from fast_feature_transform.pipeline import Pipeline
+from fast_feature_transform.pipeline import Pipeline, parquet_to_memmap
 from fast_feature_transform.transformers import (
     Cast,
     GroupAgg,
@@ -939,25 +940,42 @@ def test_nested_types_with_the_same_display_name_are_still_compared_by_field(
             Select(["x"]).fit(sources, threads=2)
 
 
-@pytest.mark.parametrize("kind", ["vector", "map"])
-def test_vectors_and_maps_are_read_together_whether_or_not_a_value_may_be_null(tmp_path: Path, kind: str) -> None:
+@pytest.mark.parametrize(
+    ("nest", "rows"),
+    [
+        pytest.param(lambda value: pa.list_(value, 2), [[1.0, 2.0], [3.0, 4.0]], id="vector"),
+        pytest.param(pa.list_, [[1.0, 2.0], [3.0, 4.0]], id="list"),
+        pytest.param(pa.large_list, [[1.0, 2.0], [3.0, 4.0]], id="large list"),
+        pytest.param(lambda value: pa.map_(pa.string(), value), [[("k", 1.0)], [("k", 2.0)]], id="map"),
+        pytest.param(
+            lambda value: pa.struct([("v", pa.list_(value))]), [{"v": [1.0]}, {"v": []}], id="struct of a list"
+        ),
+        pytest.param(lambda value: pa.list_(pa.list_(value, 2)), [[[1.0, 2.0]], []], id="list of vectors"),
+    ],
+)
+def test_lists_and_maps_are_read_together_whether_or_not_a_value_may_be_null(
+    tmp_path: Path, nest: Callable[[pa.Field], pa.DataType], rows: list[Any]
+) -> None:
     # REGRESSION: comparing nested types field by field also compared whether
-    # a value may be null. The printed type of a vector or a map leaves that
-    # out, and files that differed only in it were refused.
-    rows: list[Any] = [[1.0, 2.0], [3.0, 4.0]] if kind == "vector" else [[("k", 1.0)], [("k", 2.0)]]
+    # a value may be null, and files of vectors or maps that differed only in
+    # it were refused. The printed type of a list still named it, so the parts
+    # of such vectors, which hold lists, could not be read together.
     files: list[str] = []
     for nullable in (True, False):
-        value: pa.Field = pa.field("value", pa.float32(), nullable=nullable)
-        column: pa.DataType = pa.list_(value, 2) if kind == "vector" else pa.map_(pa.string(), value)
+        column: pa.DataType = nest(pa.field("value", pa.float32(), nullable=nullable))
         files.append(write_parquet(tmp_path / f"{nullable}.parquet", pa.table({"x": pa.array(rows, column)})))
     for number, sources in enumerate((files, files[::-1])):
         step: Select = Select(["x"]).fit(sources)
-        step.transform_parquet(sources, output_dir=tmp_path / f"parts-{number}")
-        assert pq.read_table(tmp_path / f"parts-{number}")["x"].to_pylist() == rows * 2
-        if kind == "vector":
+        parts: list[Path] = step.transform_parquet(sources, output_dir=tmp_path / f"parts-{number}")
+        again: list[Path] = step.fit(parts).transform_parquet(parts, output_dir=tmp_path / f"again-{number}")
+        for paths in (parts, again):
+            assert pq.read_table(paths)["x"].to_pylist() == rows * 2
+        if rows[0] == [1.0, 2.0]:
             step.transform_memmap(sources, output_dir=tmp_path / f"memmap-{number}")
-            written: np.ndarray = np.fromfile(tmp_path / f"memmap-{number}" / "data.mmap", np.float32)
-            np.testing.assert_array_equal(written.reshape(-1, 2), np.array(rows * 2, np.float32))
+            parquet_to_memmap(parts, output_dir=tmp_path / f"copy-{number}")
+            for name in ("memmap", "copy"):
+                written: np.ndarray = np.fromfile(tmp_path / f"{name}-{number}" / "data.mmap", np.float32)
+                np.testing.assert_array_equal(written.reshape(-1, 2), np.array(rows * 2, np.float32))
 
 
 @pytest.mark.parametrize("unit", ["s", "ms", "us", "ns"])
@@ -1023,6 +1041,16 @@ def test_files_whose_nested_columns_differ_in_type_are_still_refused(tmp_path: P
         EngineError, match=r"column 'tags' is large_list<element: string> but .* has list<element: string>$"
     ):
         Select(columns=["tags"]).fit([strings, large])
+    # Unlike a list's element, a field of a struct is compared by whether it may be null, as pyarrow compares it.
+    structs: list[str] = [
+        write_parquet(
+            tmp_path / f"struct-{nullable}.parquet",
+            pa.table({"x": pa.array([{"a": 1}], pa.struct([pa.field("a", pa.int64(), nullable=nullable)]))}),
+        )
+        for nullable in (True, False)
+    ]
+    with pytest.raises(EngineError, match=r"column 'x' is struct<a: int64 not null> but .* has struct<a: int64>$"):
+        Select(columns=["x"]).fit(structs)
 
 
 def test_files_whose_large_or_view_string_columns_differ_in_type_are_still_refused(tmp_path: Path) -> None:
