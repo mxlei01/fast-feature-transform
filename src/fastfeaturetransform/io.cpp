@@ -1040,6 +1040,19 @@ std::string plain_list_element(const arrow::DataType& type) {
   return plain ? type_tag(element) : "";
 }
 
+// What a nested type's tag cannot prove: how many fields each level has, and
+// what a struct calls them. A name can hold Arrow's own punctuation, so
+// struct<a: int64, b: int64> has one field or two. Whether a vector's elements
+// or a map's values may be null is not in the tag either. It is left out here
+// too, because files that differ in it are read alike.
+void collect_fields(const arrow::DataType& type, std::vector<std::string>& out) {
+  out.push_back(std::to_string(type.num_fields()));
+  for (const auto& field : type.fields()) {
+    if (type.id() == arrow::Type::STRUCT) out.push_back(field->name());
+    collect_fields(*field->type(), out);
+  }
+}
+
 // The entries at `order` of a dictionary of strings or bytes, copied in that
 // order into an array of their type. ArrowType is arrow::BinaryType for
 // 32-bit offsets and arrow::LargeBinaryType for 64-bit ones; strings have the
@@ -1390,13 +1403,12 @@ Batch batch_from_arrow(const arrow::RecordBatch& input) {
 
 ParquetSource::ParquetSource(const std::vector<std::string>& files, unsigned workers) {
   if (files.empty()) throw Error("no input files given");
-  using NestedTypes = std::vector<std::shared_ptr<arrow::DataType>>;
   struct Prepared {
     File file;
     Schema schema;
-    NestedTypes nested;
-    Schema sources;                          // source_kind per column, for the cross-file check
-    std::vector<std::string> list_elements;  // plain_list_element per column
+    Schema sources;                                // source_kind per column, for the cross-file check
+    std::vector<std::vector<std::string>> fields;  // collect_fields per column, for the same check
+    std::vector<std::string> list_elements;        // plain_list_element per column
     std::exception_ptr error;
   };
   auto prepare = [&](std::size_t index) -> Prepared {
@@ -1420,12 +1432,12 @@ ParquetSource::ParquetSource(const std::vector<std::string>& files, unsigned wor
     if (!status.ok()) throw Error(path + ": failed to read schema: " + status.ToString());
     Schema tagged = schema_from_arrow(*schema, path);
     Schema sources;
-    NestedTypes nested;
+    std::vector<std::vector<std::string>> fields;
     std::vector<std::string> list_elements;
     for (const auto& field : schema->fields()) {
       const auto& tag = tagged.cols[sources.cols.size()].second;
       sources.cols.emplace_back(field->name(), source_kind(*field->type(), tag));
-      nested.push_back(nested_without_dictionaries(*field->type()));
+      collect_fields(*field->type(), fields.emplace_back());
       list_elements.push_back(plain_list_element(*field->type()));
     }
     for (const auto& field : reader->manifest().schema_fields) {
@@ -1437,27 +1449,26 @@ ParquetSource::ParquetSource(const std::vector<std::string>& files, unsigned wor
       read_plain_inside_fixed_size_lists(field, false, file.properties);
     }
 
-    return {std::move(file), std::move(tagged), std::move(nested), std::move(sources), std::move(list_elements), {}};
+    return {std::move(file), std::move(tagged), std::move(sources), std::move(fields), std::move(list_elements), {}};
   };
-  NestedTypes nested;
-  std::vector<std::string> list_elements;  // the first file's, which every later file matches
+  // The first file's, which every later file matches.
+  std::vector<std::vector<std::string>> fields;
+  std::vector<std::string> list_elements;
   auto append = [&](Prepared prepared) {
     if (prepared.error) std::rethrow_exception(prepared.error);
     File& file = prepared.file;
     if (files_.empty()) {
       schema_ = std::move(prepared.schema);
       sources_ = std::move(prepared.sources);
-      nested = std::move(prepared.nested);
+      fields = std::move(prepared.fields);
       list_elements = std::move(prepared.list_elements);
     } else {
       require_same_schema(file.path, files_.front().path, prepared.schema, schema_);
       require_same_schema(file.path, files_.front().path, prepared.sources, sources_);
-      // REGRESSION: a field name can contain Arrow's own punctuation.
-      // struct<a: int64, b: int64> can name one field or two. The tags
-      // above give useful diagnostics but cannot prove the types equal.
-      for (std::size_t i = 0; i < nested.size(); ++i) {
-        const auto& got = prepared.nested[i];
-        if (nested[i] == got || (nested[i] && got && nested[i]->Equals(*got))) continue;
+      // REGRESSION: a struct with fields a and b and one with a single field
+      // named "a: int64, b" have the same tag, so the tags above let both in.
+      for (std::size_t i = 0; i < fields.size(); ++i) {
+        if (prepared.fields[i] == fields[i]) continue;
         throw Error(file.path + ": column '" + schema_.cols[i].first + "' has a different nested type than " +
                     files_.front().path);
       }
