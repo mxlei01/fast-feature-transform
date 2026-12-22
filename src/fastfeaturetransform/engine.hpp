@@ -56,13 +56,16 @@ class FittedPipeline {
   // The batch path: one streaming pass, Parquet in -> ordered part files out.
   // Once the run starts, the files in output_dir named part-<number>.parquet
   // whose number has five or more digits, and the same names ending in
-  // .tmp, are deleted, and a run that fails midway leaves none; a failure
-  // before the run starts (bad input, schema mismatch) leaves the
-  // directory's files untouched. Each part number has the width of the last
-  // part number, with at least five digits. Names are compared with their
-  // case: on a volume that ignores case, a file whose name differs from a
-  // part's only in case is not deleted, and a run that writes that part
-  // writes over it.
+  // .tmp, are deleted, and a run that fails while writing tries to remove
+  // the parts it wrote. A failure before the run starts (bad input, schema
+  // mismatch, a directory that cannot be listed or holds a directory named
+  // like a part) leaves the directory's files untouched. If a part cannot be
+  // deleted, the run stops there, and the parts deleted until then are gone.
+  // Only one process at a time may write to a directory: runs in one process
+  // wait for each other. Each part number has the width of the last part
+  // number, with at least five digits. Names are compared with their case: on
+  // a volume that ignores case, a file whose name differs from a part's only
+  // in case is not deleted, and a run that writes that part writes over it.
   std::vector<std::string> transform_batch(const std::vector<std::string>& sources,
                                            const std::string& output_dir) const;
   // Training output goes directly from transformed Arrow batches to packed

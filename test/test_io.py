@@ -216,7 +216,7 @@ def test_unreadable_output_directory_cannot_mix_parts_from_two_runs(tmp_path: Pa
         if os.access(out, os.R_OK):  # root may still list the directory
             select.transform_parquet([source], output_dir=out)
         else:
-            with pytest.raises(EngineError, match="cannot inspect old parts"):
+            with pytest.raises(EngineError, match=r"/out: cannot inspect old parts: [^/]+$"):
                 select.transform_parquet([source], output_dir=out)
             assert not (out / "part-00000.parquet").exists()
             return
@@ -231,12 +231,13 @@ def test_transform_parquet_refuses_a_directory_named_like_a_published_part(tmp_p
     out = tmp_path / "out"
     stale = out / "part-00002.parquet"
     stale.mkdir(parents=True)
-    old = stale / "old.parquet"
-    pq.write_table(pa.table({"x": [77, 88]}), old)
-    with pytest.raises(EngineError, match=r"part-00002\.parquet: cannot remove old part"):
+    old = [stale / "old.parquet", *(out / f"part-0000{number}.parquet" for number in (0, 1, 3, 4))]
+    for path in old:
+        pq.write_table(pa.table({"x": [77, 88]}), path)
+    with pytest.raises(EngineError, match=r"part-00002\.parquet: cannot remove old part: it is a directory$"):
         select.transform_parquet([source], output_dir=out)
-    assert old.is_file()
-    assert not (out / "part-00000.parquet").exists()
+    # REGRESSION: the old parts listed before the directory were deleted first.
+    assert all(pq.read_table(path)["x"].to_pylist() == [77, 88] for path in old)
 
 
 def test_part_numbers_have_the_width_of_the_last_one_at_100000_and_100001_parts(tmp_path: Path) -> None:
