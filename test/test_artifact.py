@@ -120,9 +120,9 @@ def test_provenance_survives_load_save_and_pickle(source: str, tmp_path: Path) -
 def test_save_does_not_write_through_a_link_to_the_saved_pipeline(
     source: str, tmp_path: Path, link: Callable[[Path, Path], None]
 ) -> None:
-    # REGRESSION: a temporary that was a link to the manifest let the save
-    # empty that manifest. Through a symbolic link it was then lost for good:
-    # the save returned, and manifest.json was a link to itself.
+    # REGRESSION: every save wrote manifest.json.tmp. When that was a link to
+    # the manifest, the save emptied it. Through a symbolic link it was then
+    # lost for good: the save returned, and manifest.json was a link to itself.
     saved: Path = tmp_path / "saved"
     manifest: Path = saved / "manifest.json"
     Pipeline([("e", LabelEncoder(columns=["device"]))]).fit([source]).save(saved)
@@ -132,7 +132,7 @@ def test_save_does_not_write_through_a_link_to_the_saved_pipeline(
     link(saved / "manifest.json.tmp", manifest)
     Pipeline([("s", StandardScaler(columns=["price"]))]).fit([source]).save(saved)
     assert previous.read_text() == before
-    assert [path.name for path in saved.iterdir()] == ["manifest.json"]
+    assert sorted(path.name for path in saved.iterdir()) == ["manifest.json", "manifest.json.tmp"]
     assert Pipeline.load(saved).transform_dict({"price": 2.0}) == {"price": 0.0}
 
 

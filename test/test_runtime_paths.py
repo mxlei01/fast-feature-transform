@@ -960,7 +960,7 @@ def test_concurrent_artifact_saves_publish_one_complete_manifest(tmp_path: Path,
     with ThreadPoolExecutor(max_workers=2) as executor:
         list(executor.map(save, range(2)))
     assert (directory / "manifest.json").read_text() in expected
-    assert not (directory / "manifest.json.tmp").exists()
+    assert [path.name for path in directory.iterdir()] == ["manifest.json"]
     restored = Pipeline.load(directory)
     encoder = restored["encode"]
     assert isinstance(encoder, LabelEncoder)

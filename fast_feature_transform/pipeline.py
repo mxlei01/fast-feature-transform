@@ -561,6 +561,12 @@ class Pipeline:
     def save(self, path: _StrPath) -> None:
         """Write the fitted pipeline to ``<path>/manifest.json``, which ``Pipeline.load`` reads.
 
+        The manifest is written to a temporary file beside it and renamed over
+        it, so a load reads a whole manifest: the previous one or the new one.
+        Of several saves to one directory at the same time, the last to end
+        stays. A save that is killed can leave its temporary file, named
+        ``manifest.json.<16 hexadecimal digits>.tmp``, which nothing reads.
+
         Args:
             path: Directory for ``manifest.json``, created if missing. A
                 ``manifest.json`` already there is replaced.
