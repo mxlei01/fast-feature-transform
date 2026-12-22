@@ -927,6 +927,24 @@ def test_parquet_preserves_duration_units(tmp_path: Path, unit: str, *, nested: 
     assert pa.concat_tables([pq.read_table(part) for part in parts]).equals(pa.concat_tables([table, table]))
 
 
+def test_a_tensor_of_durations_and_a_list_view_of_text_keep_their_types(tmp_path: Path) -> None:
+    # REGRESSION: the tensor came back as lists of int64, and beside a
+    # duration the list view came back as one of dictionaries.
+    wait: pa.DataType = pa.duration("ms")
+    tensor: pa.Array = pa.ExtensionArray.from_storage(
+        pa.fixed_shape_tensor(wait, [2]), pa.array([[5, 6], [7, 8]], pa.list_(wait, 2))
+    )
+    views: list[pa.Array] = [
+        pa.array([["a"], ["b", "a"]], kind(pa.string())) for kind in (pa.list_view, pa.large_list_view)
+    ]
+    table: pa.Table = pa.table({"waits": tensor, "tags": views[0], "names": views[1]})
+    source: str = write_parquet(tmp_path / "source.parquet", table)
+    parts: list[Path] = (
+        Select(table.column_names).fit([source]).transform_parquet([source], output_dir=tmp_path / "out")
+    )
+    assert pq.read_table(parts[0]).equals(table)
+
+
 def test_files_whose_nested_columns_differ_in_type_are_still_refused(tmp_path: Path) -> None:
     strings: str = write_parquet(tmp_path / "strings.parquet", pa.table({"tags": pa.array([["a"], ["b"]])}))
     numbers: str = write_parquet(tmp_path / "numbers.parquet", pa.table({"tags": pa.array([[1], [2]])}))
