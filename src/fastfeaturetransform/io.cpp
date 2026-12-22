@@ -2152,6 +2152,17 @@ std::optional<ElementType> element_type(const std::string& tag) {
 
 std::string memmap_error(const std::string& name) { return "memmap: column '" + name + "'"; }
 
+// The error for a memmap temporary that cannot be created. A name in use
+// belongs to a run that is still writing or to one that was killed. Nothing
+// here can tell which, so the message leaves removing the file to the caller.
+Error cannot_create(const std::string& path, int error) {
+  std::string reason;
+  if (error == EEXIST) {
+    reason = ", because another run is writing it or a killed one left it (remove it if no run is using it)";
+  }
+  return Error(path + ": cannot create" + reason + ": " + errno_message(error));
+}
+
 // Copy rows [first, first + count) of a field's element values into the
 // record buffer: element k of a row lands at row * stride + offset + k *
 // width. `values` holds `size` elements per row (a vector's child window, or
@@ -2302,13 +2313,15 @@ MemmapSink::MemmapSink(const std::string& dir, const Schema& schema, const std::
   if (ec) throw Error(dir_ + ": cannot create output directory: " + ec.message());
   // REGRESSION: an existing temporary may be another name for the
   // published data or index. Truncating either on open destroyed the old
-  // memmap even when the run failed before publishing anything. Acquire
-  // both names exclusively so cleanup also removes only files we created.
-  files_->fd = ::open(files_->temp.c_str(), O_RDWR | O_CREAT | O_EXCL | O_CLOEXEC, 0644);
-  if (files_->fd < 0) {
-    const int error = errno;
-    throw Error(files_->temp + ": cannot create: " + errno_message(error));
+  // memmap even when the run failed before publishing anything. Create
+  // both exclusively, so cleanup also removes only files we created.
+  // finish() creates the index's. A file in its place would fail the run
+  // there, after every row was written, so refuse it here.
+  if (std::filesystem::exists(std::filesystem::symlink_status(files_->index_temp, ec))) {
+    throw cannot_create(files_->index_temp, EEXIST);
   }
+  files_->fd = ::open(files_->temp.c_str(), O_RDWR | O_CREAT | O_EXCL | O_CLOEXEC, 0644);
+  if (files_->fd < 0) throw cannot_create(files_->temp, errno);
   files_->owns_temp = true;
   if (::ftruncate(files_->fd, static_cast<off_t>(rows_) * static_cast<off_t>(itemsize_)) != 0) {
     const int error = errno;
@@ -2456,10 +2469,7 @@ std::string MemmapSink::finish() {
     }
 
     files.index_fd = ::open(files.index_temp.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0644);
-    if (files.index_fd < 0) {
-      const int error = errno;
-      throw Error(files.index_temp + ": cannot write: " + errno_message(error));
-    }
+    if (files.index_fd < 0) throw cannot_create(files.index_temp, errno);
     files.owns_index_temp = true;
     std::size_t offset = 0;
     while (offset < metadata.size()) {

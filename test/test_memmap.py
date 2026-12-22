@@ -266,14 +266,35 @@ def test_existing_links_at_temporary_names_leave_the_previous_memmap_intact(
         temporary.symlink_to(out / name)
     else:
         temporary.hardlink_to(out / name)
-    # An index temporary is opened only after every row has been written.
-    rows = [4, None, 6] if name == "data.mmap" else [4, 6]
-    replacement = write_parquet(tmp_path / "new.parquet", pa.table({"x": rows}))
+    replacement = write_parquet(tmp_path / "new.parquet", pa.table({"x": [4, None, 6]}))
     with pytest.raises(EngineError, match=f"{name}.tmp: cannot"):
         parquet_to_memmap([replacement], output_dir=out)
     assert temporary.samefile(out / name)
     assert (data.read_bytes(), index.read_bytes()) == previous
     assert sorted(os.listdir(out)) == sorted(["data.mmap", "index.json", temporary.name])
+
+
+@pytest.mark.parametrize("name", ["data.mmap.tmp", "index.json.tmp"])
+def test_a_temporary_left_by_a_killed_run_is_refused_before_a_row_is_written(tmp_path: Path, name: str) -> None:
+    # REGRESSION: a leftover index temporary was found only once every row had
+    # been written, so the null below was reported instead, and neither
+    # message said what to do about the file.
+    source: str = write_parquet(tmp_path / "in.parquet", pa.table({"x": pa.array([1, None], pa.int64())}))
+    pipeline: Pipeline = Pipeline([("keep", Select(["x"]))]).fit([source])
+    out: Path = tmp_path / "out"
+    out.mkdir()
+    (out / name).write_text("left behind")
+    for write in (parquet_to_memmap, pipeline.transform_memmap):
+        with pytest.raises(
+            EngineError, match=rf"{name}: cannot create, because .* \(remove it if no run is using it\)"
+        ):
+            write([source], output_dir=out)
+        assert os.listdir(out) == [name]
+        assert (out / name).read_text() == "left behind"
+    (out / name).unlink()
+    with pytest.raises(EngineError, match="column 'x' has a null at row 1"):
+        pipeline.transform_memmap([source], output_dir=out)
+    assert os.listdir(out) == []
 
 
 def test_memmap_matches_every_numeric_width_and_bool(tmp_path: Path) -> None:
