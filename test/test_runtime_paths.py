@@ -295,8 +295,8 @@ def _nested_strings(kind: str) -> tuple[pa.Array, int]:
     A map's keys and rows hold no null.
 
     Args:
-        kind: "list", "large_list", "fixed_size_list", "struct", "map keys", "map values", "list of structs" or
-            "fixed_size_list of structs".
+        kind: "list", "large_list", "fixed_size_list", "struct", "struct of a required string", "map keys", "map values",
+            "list of structs" or "fixed_size_list of structs".
 
     Returns:
         The column, and the number of the Parquet leaf that holds the strings.
@@ -316,6 +316,9 @@ def _nested_strings(kind: str) -> tuple[pa.Array, int]:
         return pa.FixedSizeListArray.from_arrays(strings, 3, mask=rows), 0
     if kind == "struct":
         return records, 0
+    if kind == "struct of a required string":
+        required = pa.field("name", pa.string(), nullable=False)
+        return pa.StructArray.from_arrays([pa.array(words)], fields=[required], mask=records.is_null()), 0
     if kind == "list of structs":
         return pa.ListArray.from_arrays(offsets, records, mask=rows), 0
     if kind == "fixed_size_list of structs":
@@ -325,8 +328,9 @@ def _nested_strings(kind: str) -> tuple[pa.Array, int]:
 
 # REGRESSION: strings inside a list, large list, struct or map are read as a
 # dictionary in a child array, and their indices are checked as a top-level
-# column's are; strings inside a fixed-size list are read plain, Arrow's
-# decoder checks their indices, and the column it fails on is named. A file
+# column's are; strings inside a fixed-size list, and a required string of a
+# struct that may be null, are read plain, Arrow's decoder checks their
+# indices, and the column it fails on is named. A file
 # whose nested indices lay outside the dictionary used to crash
 # transform_parquet, or, inside a fixed-size list with null rows, to pass
 # through with wrong values. Here the dictionary page of the strings declares
@@ -339,6 +343,7 @@ def _nested_strings(kind: str) -> tuple[pa.Array, int]:
         "large_list",
         "fixed_size_list",
         "struct",
+        "struct of a required string",
         "map keys",
         "map values",
         "list of structs",
@@ -365,11 +370,11 @@ def test_parquet_dictionary_indices_outside_a_nested_dictionary_are_refused(tmp_
     model = Pipeline([("s", StandardScaler(columns=["x"]))]).fit([clean])
     (part,) = model.transform_parquet([clean], output_dir=tmp_path / "clean-out")
     assert pq.read_table(part).column("c").to_pylist() == table.column("c").to_pylist()
-    # Strings inside a fixed-size list are read plain: Arrow's decoder refuses
-    # the index, and the column that fails on its own is named.
+    # Of strings read plain, Arrow's decoder refuses the index, and the column
+    # that fails on its own is named.
     problem = (
         "column 'c' cannot be decoded: Invalid: Index not in dictionary bounds"
-        if kind.startswith("fixed_size_list")
+        if kind in {"fixed_size_list", "fixed_size_list of structs", "struct of a required string"}
         else "column 'c' has a dictionary index outside its dictionary: Index 12 out of bounds"
     )
     message = f"{corrupt}: failed to read row group 0: {problem}"

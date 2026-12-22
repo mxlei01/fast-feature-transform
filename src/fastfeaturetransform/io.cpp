@@ -172,11 +172,29 @@ std::shared_ptr<arrow::io::RandomAccessFile> open_file(const std::string& path) 
   return *input;
 }
 
+// Whether rows of `leaf` can lack a value although it may not be null itself:
+// a struct above it, with no list between them, may be null.
+bool below_nullable_struct(const parquet::ColumnDescriptor& leaf) {
+  const parquet::schema::Node* node = leaf.schema_node().get();
+  if (!node->is_required()) return false;
+  for (node = node->parent(); node != nullptr && !node->is_repeated(); node = node->parent()) {
+    if (node->is_optional()) return true;
+  }
+  return false;
+}
+
 // Parquet's dictionary reader folds plain and dictionary pages into an Arrow
 // dictionary but cannot decode the delta and byte-stream-split encodings, so
 // a column using any of those is decoded as plain strings instead.
+// REGRESSION: so is a required string of a struct that may be null. Arrow
+// gives such a leaf no null bitmap, so a row below a null struct holds an
+// index like any other. A batch without a value came with an empty
+// dictionary, and check_dictionary_indices refused the file as corrupt.
+// Arrow's writer took those rows for values too: a part's statistics counted
+// no nulls and could name a string that no row of the row group holds.
 bool dictionary_readable(const parquet::FileMetaData& metadata, int column) {
-  if (metadata.schema()->Column(column)->physical_type() != parquet::Type::BYTE_ARRAY) return false;
+  const parquet::ColumnDescriptor& leaf = *metadata.schema()->Column(column);
+  if (leaf.physical_type() != parquet::Type::BYTE_ARRAY || below_nullable_struct(leaf)) return false;
   try {
     for (int group = 0; group < metadata.num_row_groups(); ++group) {
       // Named so the metadata objects outlive the loop: encodings() returns a
