@@ -28,8 +28,8 @@ Fixed:
   integers. A vector of durations stays refused.
 - A fit keeps the values that outgrow its 64 MiB in one temporary file. It used to make a file for each group, column
   and thread. On an Apple M4 with other programs running, a median over 1,000,000 rows and 100,000 keys took 25 to 41 s
-  on ten threads and 0.2 s on one. It takes 0.3 and 0.1 s now. The file loses its name as soon as it is open, so a fit
-  that is killed leaves nothing in `temp_dir`.
+  on ten threads and takes 0.3 s now. On one thread it needs no file and takes 0.1 to 0.2 s, as before. The file loses
+  its name as soon as it is open, so a fit that is killed leaves nothing in `temp_dir`.
 - `RobustScaler` returns the quotient wherever it fits in f64, also if the distance from the center does not. For
   -1.2e308 and three times 8.9e307 it gives -4, 0, 0 and 0, where 0.0.5 gave -inf for the first. The median of two
   values whose sum overflows is their midpoint. 1e308 and 1.2e308 have a center of 1.1e308, where the fit was refused.
