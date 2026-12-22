@@ -2847,54 +2847,38 @@ def test_a_fit_that_starts_while_the_setter_assigns_waits_and_runs_the_new_steps
     _assert_runs_the_steps_it_lists(pipeline, 10.0)
 
 
-class _EndsAHeldFitWhenReadAgain:
-    """Stands in for the fits a pipeline holds: none runs, and the second read lets a held fit end first.
-
-    The steps setter reads the fits twice, before it reads the new steps
-    and again under the bind lock.
-    """
-
-    def __init__(self, fit: _HeldFit) -> None:
-        """Hold the fit, unread.
-
-        Args:
-            fit: The fit to end at the second read.
-
-        """
-        self._fit: _HeldFit = fit
-        self._reads: int = 0
-
-    @property
-    def running(self) -> bool:
-        """Read as ended; at the second read, after the held fit has bound its tree and ended.
-
-        Returns:
-            False.
-
-        """
-        self._reads += 1
-        if self._reads == 2:
-            self._fit.finish()
-        return False
-
-
-def test_an_assignment_raises_when_a_fit_binds_the_pipeline_and_ends_while_the_setter_checks(
+def test_a_fit_binds_a_nested_pipeline_after_a_first_use_of_it_that_is_still_loading(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    # The setter reads the fits of a pipeline before its binding. A fit
-    # binds a nested pipeline without the lock of that pipeline, which the
-    # setter holds for its second check, and then ends. A setter that reads
-    # the binding before the fits sees no binding and no fit that runs, and
-    # takes the steps, which the pipeline then lists while it runs the plan
-    # compiled from the old ones.
-    nested: Pipeline = Pipeline([("scale", MinMaxScaler(columns=["x"]))])
+    # REGRESSION: the first use of an unpickled pipeline loads its fit and
+    # binds it under the lock of that pipeline. A fit of a pipeline that holds
+    # it bound the new fit without that lock, so the loaded one could be bound
+    # last: the nested pipeline and its steps then kept the old fit.
+    first, second = _two_files(tmp_path)
+    fitted: Pipeline = Pipeline([("u", LabelEncoder(columns=["u"]))]).fit([first], threads=1)
+    nested: Pipeline = pickle.loads(pickle.dumps(fitted))
     root: Pipeline = Pipeline([("nested", nested)])
-    with _HeldFit(monkeypatch, root, _scaled_file(tmp_path)) as fit:
-        fit.start()
-        vars(nested)["_fits"] = (_EndsAHeldFitWhenReadAgain(fit),)
-        with pytest.raises(RuntimeError, match="^Pipeline is already fitted"):
-            nested.steps = _new_steps()
-    _assert_runs_the_steps_it_lists(root, 1.0)
+    waited: threading.Event = threading.Event()
+    bind: Callable[..., Any] = Pipeline._bind_stages
+    with _HeldFit(monkeypatch, root, second) as fit:
+        fit.start()  # it has read the steps of the nested pipeline
+        vars(nested)["_bind_lock"] = _WatchedLock(waited)
+
+        def end_the_fit() -> None:
+            fit.finish()
+            waited.set()
+
+        def bind_the_loaded_fit(pipeline: Pipeline, *args: Any, **kwargs: Any) -> Any:
+            monkeypatch.setattr(Pipeline, "_bind_stages", bind)
+            threading.Thread(target=end_the_fit, daemon=True).start()
+            assert waited.wait(_WAIT)  # the fit waits for the lock, or has ended
+            return bind(pipeline, *args, **kwargs)
+
+        monkeypatch.setattr(Pipeline, "_bind_stages", bind_the_loaded_fit)
+        nested._ensure_bound()
+    encoder = nested["u"]
+    assert isinstance(encoder, LabelEncoder)
+    assert encoder.label_maps_ == {"u": {"b": 1, "c": 2}}
 
 
 class _UnreadableScaler(MinMaxScaler):

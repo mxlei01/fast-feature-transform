@@ -764,10 +764,6 @@ class Pipeline:
             RuntimeError: If it is.
 
         """
-        # The fits are read before the binding. A fit binds a nested pipeline
-        # without the lock of that pipeline, and ends after it binds, so when
-        # every fit read here has ended, the binding read next shows what they
-        # bound.
         fitting: bool = any(fit.running for fit in self._fits)
         # Checked without _ensure_bound: an unpickled pipeline is fitted even
         # before its manifest is loaded, and refusing must not load it just to
@@ -865,7 +861,12 @@ class Pipeline:
             # hold a copy made while binding its first occurrence.
             seen.add(id(step))
             if isinstance(step, Pipeline):
-                step._bind_stages(handle, prefix=stage, reading=reading, seen=seen)
+                # REGRESSION: another thread can be loading or fitting the
+                # nested pipeline, which binds its steps under its own lock.
+                # A bind here without that lock could end first, and the
+                # older fit was then bound over this one.
+                with step._bind_lock:
+                    step._bind_stages(handle, prefix=stage, reading=reading, seen=seen)
             else:
                 step._bind(handle, stage, standalone=False)
         if distinct is not None:
