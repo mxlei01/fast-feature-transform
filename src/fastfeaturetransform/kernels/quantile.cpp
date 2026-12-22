@@ -1,7 +1,7 @@
 // quantile_encode and summary_encode: a category becomes a quantile of its
 // target values, shrunk toward the same quantile of the whole target. An
 // exact quantile needs every target value of a category, so both keep those
-// values in buffers that spill to temporary files and sort externally once
+// values in buffers that spill to a temporary file and sort externally once
 // spilled; resident memory grows with distinct categories, not with rows.
 
 #include <arrow/util/utf8.h>
@@ -124,7 +124,7 @@ using ValueBuffers = CategoryAccumulator<SpillVector<double>>;
 //   * a target value that is NaN or infinity is an error, and -0.0 reads as
 //     0.0, because the fitted table is JSON and the sorted buffer must not
 //     depend on the split
-//   * target values spill to temporary files under the fit's shared memory
+//   * target values spill to a temporary file under the fit's shared memory
 //     budget, so memory grows with distinct categories, not with rows; the
 //     fitted table is independent of the split
 // ---------------------------------------------------------------------------

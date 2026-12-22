@@ -354,18 +354,21 @@ class Pipeline:
 
         Fit reads Parquet in batches. Steps that need every value (exact
         medians, quantiles, k-means and power fits) keep those values within a
-        64 MiB budget per fit and move them to temporary files when they
+        64 MiB budget per fit and move them to a temporary file when they
         outgrow it, trading disk space and I/O time for memory. The budget
         covers those values only: fitted tables, batches and Parquet decoder
-        buffers take memory too. Nothing is sampled.
+        buffers take memory too, and so does about half a kilobyte per group,
+        column and thread once the budget is used up. Nothing is sampled.
 
         Args:
             X: A list or tuple of Parquet file paths.
             y: Ignored; present to match scikit-learn's ``fit(X, y)``.
             threads: Worker threads for the engine; 0 uses all cores.
-            temp_dir: Existing parent directory for private temporary spill files;
-                defaults to the system temporary directory. The files are
-                deleted when the fit ends or fails.
+            temp_dir: Existing directory for the temporary file of the fit;
+                defaults to the system temporary directory. The file has
+                no name there, so it is gone when the fit ends, fails or is
+                killed. It can take about three times the space of the values
+                that the steps keep.
 
         Returns:
             self, fitted.
@@ -571,9 +574,11 @@ class Pipeline:
             X: A list or tuple of Parquet file paths.
             y: Ignored; present to match scikit-learn's ``fit_transform(X, y)``.
             threads: Worker threads for the engine; 0 uses all cores.
-            temp_dir: Existing parent directory for private temporary spill files;
-                defaults to the system temporary directory. The files are
-                deleted when the fit ends or fails.
+            temp_dir: Existing directory for the temporary file of the fit;
+                defaults to the system temporary directory. The file has
+                no name there, so it is gone when the fit ends, fails or is
+                killed. It can take about three times the space of the values
+                that the steps keep.
             output_dir: Directory for output part files; a temporary directory
                 is created when omitted and removed with its files if the
                 call raises.

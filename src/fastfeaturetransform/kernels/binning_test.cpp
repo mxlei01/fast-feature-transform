@@ -67,6 +67,7 @@ std::unique_ptr<fft::Kernel> fit_binning_with_memory(const std::string& id, cons
     }
     REQUIRE(memory->peak_bytes_in_memory() <= limit);
     REQUIRE((memory->spill_files_created() > 0) == expect_spill);
+    REQUIRE(memory->temp_file() == -1);  // a failed fit closes its file too
   }
   memory.reset();
   REQUIRE(std::filesystem::is_empty(temporary.path));
@@ -1351,12 +1352,19 @@ TEST_CASE("spilled kmeans preserves relocation ties repeated labels and constant
     int bins;
     nlohmann::json expected = nullptr;
   };
-  std::vector<Case> cases{{"empty relocation", {0.0, 0.0, 0.0, 0.0, 1.0, 5.0, 0.0, 0.0}, 5, {0.0, 0.0, 0.5, 3.0, 5.0}},
-                          {"distance ties", {-9.0, -9.0, -9.0, 0.0, 0.0, 0.0, 9.0, 9.0, 9.0}, 7},
-                          {"more clusters than distinct values", {0.0, 0.0, 0.0, 0.0, 10.0, 10.0, 10.0, 10.0}, 8},
-                          {"constant", std::vector<double>(16, 3.0), 4, {3.0, 3.0}},
-                          {"assignment ties", {-8.0, -4.0, 0.0, 4.0, 8.0}, 2, {-8.0, 1.0, 8.0}},
-                          {"ordinary", {}, 13}};
+  // Except for the constant column, which scikit-learn 1.9.0 gives infinite
+  // edges, these are its edges for the sorted values.
+  std::vector<Case> cases{{"empty relocation", {0.0, 0.0, 0.0, 0.0, 1.0, 5.0, 0.0, 0.0}, 5, {0.0, 0.5, 3.0, 5.0}},
+                          {"distance ties", {-9.0, 0.0, 9.0}, 7, {-9.0, -4.5, 4.5, 9.0}},
+                          {"more clusters than distinct values", {0.0, 10.0}, 8, {0.0, 5.0, 10.0}},
+                          {"constant", {3.0}, 4, {3.0, 3.0}},
+                          {"assignment ties", {-8.0, -4.0, 0.0, 4.0, 8.0}, 2, {-8.0, 1.0, 8.0}}};
+  // A buffer keeps its first 256 bytes in memory, so each value comes 120 times.
+  for (Case& example : cases) {
+    const std::vector<double> once = example.values;
+    for (int copy = 1; copy < 120; ++copy) example.values.insert(example.values.end(), once.begin(), once.end());
+  }
+  cases.push_back({"ordinary", {}, 13});
   for (int i = 0; i < 513; ++i) cases.back().values.push_back(static_cast<double>((i * 127) % 513 - 256) / 16.0);
   const fft::Schema schema{{{"x", "f64"}}};
   for (const auto& example : cases) {
@@ -1376,9 +1384,11 @@ TEST_CASE("spilled kmeans preserves relocation ties repeated labels and constant
   }
 }
 
-TEST_CASE("spilled binning failures retain validation and remove temporary data") {
+TEST_CASE("spilled binning failures retain validation and close the temporary file") {
   const fft::Schema schema{{{"x", "f64"}}};
-  const auto prefix = make_batch({"x"}, {f64_column({1.0, 2.0, 3.0, 4.0})});
+  std::vector<double> values;
+  for (int i = 0; i < 40; ++i) values.push_back(i);  // more than a buffer keeps in memory
+  const auto prefix = make_batch({"x"}, {f64_column(values)});
   const auto invalid = make_batch({"x"}, {f64_column({std::numeric_limits<double>::infinity()})});
   const auto missing = make_batch({"x"}, {numeric_column<arrow::DoubleType>({std::nullopt})});
   for (const std::string id : {"robust_scale", "quantile_transform", "k_bins_discretize"}) {
@@ -1393,9 +1403,9 @@ TEST_CASE("spilled binning failures retain validation and remove temporary data"
                         ContainsSubstring("has nulls"));
   }
   REQUIRE_THROWS_WITH(
-      fit_binning_with_memory("k_bins_discretize", {{"columns", {"x"}}, {"n_bins", 5}, {"strategy", "kmeans"}}, schema,
+      fit_binning_with_memory("k_bins_discretize", {{"columns", {"x"}}, {"n_bins", 41}, {"strategy", "kmeans"}}, schema,
                               {prefix}, 0, true),
-      ContainsSubstring("fewer than the 5 clusters"));
+      ContainsSubstring("fewer than the 41 clusters"));
 }
 
 TEST_CASE("disabled RobustScaler retains fit validation without buffering") {

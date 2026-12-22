@@ -1,5 +1,5 @@
 // Buffers for exact fits: the values they keep share one automatic memory
-// target and spill to private temporary files beyond it.
+// target and spill to one private temporary file beyond it.
 #pragma once
 
 #include <algorithm>
@@ -16,6 +16,7 @@
 #include <string>
 #include <type_traits>
 #include <utility>
+#include <vector>
 
 #include "fastfeaturetransform/core.hpp"
 
@@ -36,15 +37,15 @@ class FitMemory {
   FitMemory& operator=(const FitMemory&) = delete;
   const FitMemoryOptions& options() const;
   // In-memory values and ordinary caches stay inside the automatic target.
-  // Once it is exhausted, each spilled vector still gets one small fixed IO
-  // buffer, reported separately as fallback bytes.
+  // Once it is exhausted, each vector still gets one small buffer, for its
+  // values or for its IO, reported separately as fallback bytes.
   std::size_t bytes_in_memory() const;
   std::size_t peak_bytes_in_memory() const;
   std::size_t fallback_bytes_in_memory() const;
   std::size_t peak_fallback_bytes_in_memory() const;
   std::size_t spill_files_created() const;
-  std::size_t open_files() const;
-  std::string temp_directory() const;
+  // The descriptor of the temporary file, or -1 while no vector is spilled.
+  int temp_file() const;
   bool try_reserve(std::size_t bytes);
   void release(std::size_t bytes) noexcept;
   void reserve_fallback(std::size_t bytes);
@@ -54,10 +55,11 @@ class FitMemory {
   friend class SpillFile;
   struct Impl;
   std::unique_ptr<Impl> impl_;
-  std::string create_file();
-  void read_file(const std::string& path, std::size_t offset, std::span<std::byte> bytes);
-  void write_file(const std::string& path, std::size_t offset, std::span<const std::byte> bytes);
-  void remove_file(const std::string& path) noexcept;
+  void open_spill();
+  void close_spill(const std::vector<std::size_t>& pieces) noexcept;
+  std::size_t take_piece(std::size_t piece);
+  void read_at(std::size_t place, std::span<std::byte> bytes) const;
+  void write_at(std::size_t place, std::span<const std::byte> bytes);
 };
 
 std::shared_ptr<FitMemory> current_fit_memory();
@@ -73,8 +75,11 @@ class FitMemoryScope {
   std::shared_ptr<FitMemory> previous_;
 };
 
-// A file holds its context alive. Readers never use mmap; offsets and short IO
-// are checked centrally, and file/context destruction removes temporary data.
+// What one spilled vector has in the temporary file of its fit, addressed from
+// 0 as if it were a file of its own. It lies in pieces, which are taken as the
+// vector grows and used again by others after it. All vectors share one file,
+// because a grouped median has one vector per group, column and thread, and a
+// file for each of them would take minutes to make and remove.
 class SpillFile {
  public:
   explicit SpillFile(std::shared_ptr<FitMemory> memory);
@@ -86,7 +91,7 @@ class SpillFile {
 
  private:
   std::shared_ptr<FitMemory> memory_;
-  std::string path_;
+  std::vector<std::size_t> pieces_;  // the place in the file of each piece
 };
 
 namespace spill_detail {
@@ -122,12 +127,14 @@ struct WorkBuffer {
 }  // namespace spill_detail
 
 // RAM backing and ordinary IO caches share the FitMemory target. On exhaustion,
-// each spilled vector keeps one separately accounted IO buffer of at most 256
-// bytes (or one T for larger records). This overhead scales with columns/groups,
-// not values per group. Each active chunk operation additionally uses <=64 KiB
+// a vector still keeps up to 256 bytes of values in memory, and once it is
+// spilled one IO buffer of at most 256 bytes (or one T for larger records),
+// both accounted separately. This overhead scales with columns/groups, not
+// values per group. Each active chunk operation additionally uses <=64 KiB
 // scratch (rewrite_from <=128 KiB), or one T if a record exceeds a chunk.
 // External sort uses <=1 MiB run scratch, then <=128 KiB merge scratch, eight
-// run cursors and two files. Scratch never grows with rows or the number of runs.
+// run cursors and twice its place in the file. Scratch never grows with rows or
+// the number of runs.
 // One vector has one owner at a time; independent vectors can share a context.
 template <typename T>
 class SpillVector {
@@ -184,12 +191,7 @@ class SpillVector {
 
   void clear() noexcept {
     file_.reset();
-    if (values_ != nullptr) {
-      spill_detail::deallocate(values_);
-      memory_->release(capacity_ * sizeof(T));
-    }
-    values_ = nullptr;
-    capacity_ = 0;
+    free_values();
     size_ = 0;
     free_cache();
   }
@@ -230,7 +232,7 @@ class SpillVector {
       return;
     }
     flush();
-    spill_detail::WorkBuffer<T> scratch(count);
+    spill_detail::WorkBuffer<T> scratch(std::min(count, size_));
     for (std::size_t first = 0; first < size_;) {
       const auto length = std::min(count, size_ - first);
       auto chunk = std::span<T>(scratch.data, length);
@@ -357,6 +359,7 @@ class SpillVector {
     swap(values_, other.values_);
     swap(size_, other.size_);
     swap(capacity_, other.capacity_);
+    swap(values_fallback_, other.values_fallback_);
     swap(file_, other.file_);
     swap(cache_, other.cache_);
     swap(cache_capacity_, other.cache_capacity_);
@@ -374,33 +377,46 @@ class SpillVector {
     const auto allocation = bytes(capacity);
     // Charge the new allocation before releasing the old one so growth's
     // temporary double allocation also remains within the shared RAM budget.
-    if (memory_->try_reserve(allocation)) {
+    // A few values stay in memory beyond that budget too: spilled, they would
+    // need an IO buffer of the same size.
+    const bool fallback = !memory_->try_reserve(allocation);
+    if (!fallback || allocation <= spill_detail::fallback_bytes) {
+      if (fallback) memory_->reserve_fallback(allocation);
       T* replacement;
       try {
         replacement = spill_detail::allocate<T>(capacity);
       } catch (...) {
-        memory_->release(allocation);
+        release_bytes(allocation, fallback);
         throw;
       }
       if (size_ != 0) std::memcpy(replacement, values_, bytes(size_));
-      if (values_) {
-        spill_detail::deallocate(values_);
-        memory_->release(bytes(capacity_));
-      }
+      free_values();
       values_ = replacement;
       capacity_ = capacity;
+      values_fallback_ = fallback;
       return;
     }
     auto file = std::make_unique<SpillFile>(memory_);
     if (size_ != 0) file->write(0, std::as_bytes(std::span<T>(values_, size_)));
     file_ = std::move(file);
-    if (values_) {
-      spill_detail::deallocate(values_);
-      memory_->release(bytes(capacity_));
-      values_ = nullptr;
-      capacity_ = 0;
-    }
+    free_values();
     ensure_cache();
+  }
+
+  void release_bytes(std::size_t count, bool fallback) const noexcept {
+    if (fallback) {
+      memory_->release_fallback(count);
+    } else {
+      memory_->release(count);
+    }
+  }
+
+  void free_values() noexcept {
+    if (values_ == nullptr) return;
+    spill_detail::deallocate(values_);
+    release_bytes(capacity_ * sizeof(T), values_fallback_);
+    values_ = nullptr;
+    capacity_ = 0;
   }
 
   void append_span(std::span<const T> values) {
@@ -490,11 +506,7 @@ class SpillVector {
   void free_cache() noexcept {
     if (cache_) {
       spill_detail::deallocate(cache_);
-      if (cache_fallback_) {
-        memory_->release_fallback(cache_capacity_ * sizeof(T));
-      } else {
-        memory_->release(cache_capacity_ * sizeof(T));
-      }
+      release_bytes(cache_capacity_ * sizeof(T), cache_fallback_);
     }
     cache_ = nullptr;
     cache_capacity_ = 0;
@@ -574,6 +586,7 @@ class SpillVector {
   mutable std::size_t cache_capacity_ = 0, cache_start_ = 0, cache_count_ = 0;
   mutable bool cache_dirty_ = false;
   mutable bool cache_fallback_ = false;
+  bool values_fallback_ = false;
 };
 
 }  // namespace fastfeaturetransform

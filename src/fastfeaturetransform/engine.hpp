@@ -4,8 +4,8 @@
 // streams every row group once, applying ready ops in memory and feeding the
 // accumulators of ops fitting this pass — then finalizes and advances. No
 // intermediate transformed datasets are written; re-streaming recomputes
-// cheap row maps, while the values exact fits keep can spill to temporary
-// files.
+// cheap row maps, while the values exact fits keep can spill to a temporary
+// file.
 #pragma once
 
 #include <functional>

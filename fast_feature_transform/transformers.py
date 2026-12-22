@@ -344,7 +344,7 @@ def _fit_engine(threads: int, temp_dir: _StrPath | None) -> _core.Engine:
 
     Args:
         threads: Worker count, or zero for all cores.
-        temp_dir: Parent directory for private spill files; None or an empty
+        temp_dir: Directory for the temporary file of the fit; None or an empty
             string uses the system temporary directory.
 
     Returns:
@@ -513,18 +513,21 @@ class Transformer:
 
         Fit reads Parquet in batches. Steps that need every value (exact
         medians, quantiles, k-means and power fits) keep those values within a
-        64 MiB budget per fit and move them to temporary files when they
+        64 MiB budget per fit and move them to a temporary file when they
         outgrow it, trading disk space and I/O time for memory. The budget
         covers those values only: fitted tables, batches and Parquet decoder
-        buffers take memory too. Nothing is sampled.
+        buffers take memory too, and so does about half a kilobyte per group,
+        column and thread once the budget is used up. Nothing is sampled.
 
         Args:
             X: A list or tuple of Parquet file paths.
             y: Ignored; present to match scikit-learn's ``fit(X, y)``.
             threads: Worker threads for the engine; 0 uses all cores.
-            temp_dir: Existing parent directory for private temporary spill files;
-                defaults to the system temporary directory. The files are
-                deleted when the fit ends or fails.
+            temp_dir: Existing directory for the temporary file of the fit;
+                defaults to the system temporary directory. The file has
+                no name there, so it is gone when the fit ends, fails or is
+                killed. It can take about three times the space of the values
+                that the steps keep.
 
         Returns:
             self, fitted.
@@ -1109,7 +1112,7 @@ class GroupAgg(Transformer):
     key, and a key whose values were all null, yield 0 for every aggregate,
     like LabelEncoder's index 0. The streaming aggregates keep memory
     proportional to the number of keys; ``median`` keeps every value per key
-    and moves them to temporary files when they outgrow the fit's memory
+    and moves them to a temporary file when they outgrow the fit's memory
     budget.
     """
 
@@ -2461,7 +2464,7 @@ class QuantileEncoder(Transformer):
     ``handle_unknown="value"``, a null under ``"return_nan"``, and an error
     under ``"error"``. The encoded column becomes f64 in place. An exact
     quantile needs every target value, so the fit keeps them all, for each
-    encoded column and for the prior, and moves them to temporary files when
+    encoded column and for the prior, and moves them to a temporary file when
     they outgrow the fit's memory budget.
     """
 
@@ -3186,7 +3189,7 @@ class RobustScaler(Transformer):
     infinity is an error. The column becomes f64 in place, and an integer
     column is widened to f64, so a magnitude past 2^53 rounds. An exact
     median and quantile need every value of a column, so the fit keeps them
-    all and moves them to temporary files when they outgrow the fit's memory
+    all and moves them to a temporary file when they outgrow the fit's memory
     budget; with centering and scaling both off, it keeps none.
     """
 
@@ -3292,7 +3295,7 @@ class QuantileTransformer(Transformer):
     does; a value that is NaN or infinity is an error. The column becomes f64
     in place, and an integer column is widened to f64. The grid needs every
     value of a column, so the fit keeps them all, never a subsample, and
-    moves them to temporary files when they outgrow the fit's memory budget.
+    moves them to a temporary file when they outgrow the fit's memory budget.
     """
 
     kernel_id: ClassVar[str] = "quantile_transform"
@@ -3403,7 +3406,7 @@ class KBinsDiscretizer(Transformer):
     transform, because scikit-learn refuses one outright; so is a value that is
     NaN or infinity. An integer column is widened to f64, so a magnitude past
     2^53 rounds. ``"quantile"`` and ``"kmeans"`` keep every value and move them
-    to temporary files when they outgrow the fit's memory budget, while
+    to a temporary file when they outgrow the fit's memory budget, while
     ``"uniform"`` needs only the extremes and keeps nothing. Spilled k-means
     makes sequential passes and gives the same edges, bit for bit, as a fit
     held in memory.
@@ -3711,7 +3714,7 @@ class SplineTransformer(Transformer):
     places them at ``linspace(min, max, n_knots)``, which needs only the
     column's minimum and maximum; ``knots="quantile"`` places them at the
     percentiles of the column's non-null values, which the fit keeps and
-    moves to temporary files when they outgrow the fit's memory budget.
+    moves to a temporary file when they outgrow the fit's memory budget.
     ``degree`` further knots are added beyond each end, spaced like the two
     knots at that end (under ``extrapolation="periodic"``, like the knots at
     the other end, so the two ends meet), and the basis is the Cox-de Boor

@@ -1,6 +1,7 @@
 """Tests for exact fits: one result for any row-group split, bounded fit batches, and temporary-file cleanup."""
 
 import os
+import stat
 from collections.abc import Callable
 from pathlib import Path
 
@@ -55,6 +56,18 @@ def _fixture(rows: int = 2049) -> pa.Table:
             "y": pa.array(((index * 17) % 211 - 105).astype(np.float64) / 8, mask=index % 31 == 0),
         }
     )
+
+
+def _open_files_without_a_name() -> int:
+    """Count the open files that have no name, such as the temporary file of a running fit."""
+    count = 0
+    for name in os.listdir("/dev/fd"):
+        try:
+            status = os.fstat(int(name))
+        except OSError:  # the listing's own descriptor is closed by now
+            continue
+        count += stat.S_ISREG(status.st_mode) and status.st_nlink == 0
+    return count
 
 
 def _assert_bits(left: pa.Table, right: pa.Table) -> None:
@@ -143,6 +156,7 @@ def test_automatic_spill_and_failure_cleanup_preserve_fitted_state(tmp_path: Pat
     pq.write_table(chunk.slice(0, 16), reference_path)
     scaler = RobustScaler(columns=["x"]).fit([reference_path], threads=1)
     expected = scaler._state()
+    open_files = _open_files_without_a_name()
 
     # A directory that exists, so the fit starts, but that the spill cannot
     # write into. (A path that is not a directory is refused before the fit.)
@@ -167,3 +181,4 @@ def test_automatic_spill_and_failure_cleanup_preserve_fitted_state(tmp_path: Pat
         scaler.fit([path, invalid], threads=1, temp_dir=scratch)
     assert scaler._state() == expected
     assert list(scratch.iterdir()) == []
+    assert _open_files_without_a_name() == open_files
