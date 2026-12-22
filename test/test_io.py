@@ -262,16 +262,27 @@ def test_part_numbers_have_the_width_of_the_last_one_at_100000_and_100001_parts(
 
 def test_output_statistics_use_only_values_in_the_row_group(tmp_path: Path) -> None:
     values = ["a"] + ["z" if i % 2 else None for i in range(1, 65_636)]
-    table = pa.table({"s": values, "tags": [[value] for value in values], "pair": [{"s": value} for value in values]})
+    # REGRESSION: a row whose struct is null counted as a value of a string
+    # that may not be null itself, so its statistics had no nulls.
+    guest = pa.struct([pa.field("s", pa.string(), nullable=False)])
+    table = pa.table(
+        {
+            "s": values,
+            "tags": [[value] for value in values],
+            "pair": [{"s": value} for value in values],
+            "guest": pa.array([None if value is None else {"s": value} for value in values], guest),
+        }
+    )
     source = write_parquet(tmp_path / "input.parquet", table)
     parts = Select(columns=table.column_names).fit([source]).transform_parquet([source], output_dir=tmp_path / "out")
     file = pq.ParquetFile(parts[0])
     assert file.num_row_groups > 1
     for group in range(file.num_row_groups):
-        nonnull = file.read_row_group(group).column("s").drop_null().to_pylist()
-        for leaf in range(3):
+        column = file.read_row_group(group).column("s")
+        nonnull = column.drop_null().to_pylist()
+        for leaf in range(table.num_columns):
             stats = file.metadata.row_group(group).column(leaf).statistics
-            assert (stats.min, stats.max) == (min(nonnull), max(nonnull))
+            assert (stats.min, stats.max, stats.null_count) == (min(nonnull), max(nonnull), column.null_count)
 
 
 def test_transform_parquet_refuses_a_source_inside_the_output_dir(tmp_path: Path) -> None:
@@ -668,6 +679,34 @@ def test_files_that_store_one_nested_string_column_differently_are_read_together
     assert len(parts) == len(sources)
     # pyarrow reads the parts back as one table, each column of one type.
     assert pq.read_table(tmp_path / "out").equals(pa.concat_tables([table] * len(sources)))
+
+
+@pytest.mark.parametrize("text", [pa.string(), pa.binary()], ids=str)
+@pytest.mark.parametrize("dictionary", [True, False], ids=["dictionary pages", "plain pages"])
+@pytest.mark.parametrize(
+    ("nulls", "group"), [(2, 2), (_BATCH_ROWS, 2 * _BATCH_ROWS)], ids=["a row group", "the first batch"]
+)
+def test_a_required_string_of_a_struct_that_is_null_in_a_whole_batch_passes_through(
+    tmp_path: Path, nulls: int, group: int, *, dictionary: bool, text: pa.DataType
+) -> None:
+    # REGRESSION: a required string has no null bitmap of its own, so its
+    # rows below a null struct were taken for indices. A batch without a
+    # value had an empty dictionary, and the file was refused as corrupt.
+    guest: pa.DataType = pa.struct([pa.field("name", text, nullable=False)])
+    guests: list[dict[str, bytes] | None] = [*[None] * nulls, {"name": b"Ada"}, {"name": b"Bo"}]
+    table: pa.Table = pa.table(
+        {
+            "guest": pa.array(guests, guest),
+            "party": pa.array([[one] for one in guests], pa.list_(guest)),
+            "visit": pa.array([{"guest": one} for one in guests], pa.struct([("guest", guest)])),
+            "by_day": pa.array([[("Monday", one)] for one in guests], pa.map_(pa.string(), guest)),
+        }
+    )
+    source: str = write_parquet(tmp_path / "in.parquet", table, row_group_size=group, use_dictionary=dictionary)
+    parts: list[Path] = (
+        Select(table.column_names).fit([source]).transform_parquet([source], output_dir=tmp_path / "out")
+    )
+    assert pq.read_table(parts).to_pydict() == table.to_pydict()
 
 
 @pytest.mark.parametrize("leaf", [pa.large_string(), pa.string_view()], ids=str)
