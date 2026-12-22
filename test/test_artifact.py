@@ -116,6 +116,26 @@ def test_provenance_survives_load_save_and_pickle(source: str, tmp_path: Path) -
     assert _manifest(restored)["library_version"] == "9.9.9"
 
 
+@pytest.mark.parametrize("link", [Path.symlink_to, Path.hardlink_to])
+def test_save_does_not_write_through_a_link_to_the_saved_pipeline(
+    source: str, tmp_path: Path, link: Callable[[Path, Path], None]
+) -> None:
+    # REGRESSION: every save wrote manifest.json.tmp. When that was a link to
+    # the manifest, the save emptied it. Through a symbolic link it was then
+    # lost for good: the save returned, and manifest.json was a link to itself.
+    saved: Path = tmp_path / "saved"
+    manifest: Path = saved / "manifest.json"
+    Pipeline([("e", LabelEncoder(columns=["device"]))]).fit([source]).save(saved)
+    before: str = manifest.read_text()
+    previous: Path = tmp_path / "previous.json"
+    previous.hardlink_to(manifest)
+    link(saved / "manifest.json.tmp", manifest)
+    Pipeline([("s", StandardScaler(columns=["price"]))]).fit([source]).save(saved)
+    assert previous.read_text() == before
+    assert sorted(path.name for path in saved.iterdir()) == ["manifest.json", "manifest.json.tmp"]
+    assert Pipeline.load(saved).transform_dict({"price": 2.0}) == {"price": 0.0}
+
+
 def test_unknown_schema_version_is_rejected_on_load(source: str) -> None:
     manifest = _manifest(Pipeline([("e", LabelEncoder(columns=["device"]))]).fit([source]))
     manifest["schema_version"] = "42.0.0"

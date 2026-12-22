@@ -20,6 +20,7 @@
 #include <fstream>
 #include <functional>
 #include <mutex>
+#include <random>
 #include <span>
 #include <sstream>
 #include <string_view>
@@ -822,12 +823,17 @@ void FittedPipeline::save(const std::string& dir) const {
   const auto directory_mutex = output_mutex(dir);
   std::lock_guard<std::mutex> directory_lock(*directory_mutex);
   const std::string path = dir + "/manifest.json";
-  const std::string temp = path + ".tmp";
+  // REGRESSION: each save has a temporary of its own, named by 64 random bits.
+  // Process ids would not do, because containers that share a volume repeat
+  // them. All saves used to write manifest.json.tmp: two processes could write
+  // into it at once, and the first rename published what was there. As a link
+  // to the published manifest, it let the open empty that manifest.
+  std::random_device random;
+  const std::string temp = std::format("{}.{:08x}{:08x}.tmp", path, random(), random());
   // REGRESSION: only a temporary this call opened is removed again. A failed
-  // open leaves alone what its name reaches, such as a directory in the
-  // temporary's place, or the directory that a NUL in dir cuts the name to.
-  // The cleanup used to run after a failed open too, and removed such a
-  // directory when it was empty.
+  // open leaves alone what its name reaches, such as the directory that a NUL
+  // in dir cuts the name to. The cleanup used to run after a failed open too,
+  // and removed such a directory when it was empty.
   bool opened = false;
   try {
     std::ofstream file(temp);

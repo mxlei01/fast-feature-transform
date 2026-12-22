@@ -27,12 +27,24 @@
 
 namespace fft = fastfeaturetransform;
 using Catch::Matchers::ContainsSubstring;
+using Catch::Matchers::EndsWith;
 using Catch::Matchers::Equals;
+using Catch::Matchers::StartsWith;
 using fft::testing::f64_column;
 using fft::testing::make_batch;
 using fft::testing::read_task;
 using fft::testing::TempDir;
 using fft::testing::utf8_column;
+
+namespace {
+
+std::vector<std::string> entries(const std::filesystem::path& dir) {
+  std::vector<std::string> names;
+  for (const auto& entry : std::filesystem::directory_iterator(dir)) names.push_back(entry.path().filename().string());
+  return names;
+}
+
+}  // namespace
 
 TEST_CASE("parallel_for runs every task exactly once with valid worker ids") {
   constexpr std::size_t kTasks = 1000;
@@ -344,44 +356,38 @@ TEST_CASE("a failed save leaves nothing new behind") {
   fft::FittedPipeline loaded = fft::FittedPipeline::load_json(kManifest);
   std::filesystem::create_directories(dir.path / "artifact" / "manifest.json");  // a directory in the way
   REQUIRE_THROWS_AS(loaded.save((dir.path / "artifact").string()), fft::Error);
-  REQUIRE_FALSE(std::filesystem::exists(dir.path / "artifact" / "manifest.json.tmp"));
+  REQUIRE(entries(dir.path / "artifact") == std::vector<std::string>{"manifest.json"});
 }
 
 // REGRESSION: a save whose temporary cannot be opened removes nothing. Its
 // cleanup used to remove what the temporary's name reached when that was an
-// empty directory: one in the temporary's place, or the directory a NUL in
-// the path cuts the name to, which the caller did not name.
+// empty directory, such as the one a NUL in the path cuts the name to, which
+// the caller did not name.
 TEST_CASE("a save that cannot open its temporary removes no directory") {
   TempDir dir;
   fft::FittedPipeline loaded = fft::FittedPipeline::load_json(kManifest);
-  SECTION("a directory in the temporary's place") {
-    const std::filesystem::path in_place = dir.path / "artifact" / "manifest.json.tmp";
-    std::filesystem::create_directories(in_place);
-    REQUIRE_THROWS_WITH(loaded.save((dir.path / "artifact").string()), ContainsSubstring("cannot write"));
-    REQUIRE(std::filesystem::is_directory(in_place));
-  }
-  SECTION("a NUL in the path") {
-    const std::filesystem::path kept = dir.path / "kept";
-    std::filesystem::create_directory(kept);
-    const std::string cut = kept.string() + std::string(1, '\0') + "junk";
-    REQUIRE_THROWS_AS(loaded.save(cut), fft::Error);  // what() ends at the NUL
-    REQUIRE(std::filesystem::is_directory(kept));
-  }
+  const std::filesystem::path kept = dir.path / "kept";
+  std::filesystem::create_directory(kept);
+  const std::string cut = kept.string() + std::string(1, '\0') + "junk";
+  REQUIRE_THROWS_AS(loaded.save(cut), fft::Error);  // what() ends at the NUL
+  REQUIRE(std::filesystem::is_directory(kept));
 }
 
 // A save whose write fails after its temporary opened removes the temporary
-// and publishes nothing. A file size limit of 16 bytes stages a disk that
-// refuses the write; the signal sent with the refusal is ignored meanwhile.
-// Nothing is asserted while the limit holds, because it also binds a file
-// that Catch2 reports to.
-TEST_CASE("a save whose write fails removes its temporary") {
+// and publishes nothing. Its message names the temporary, and two saves have
+// two: with one name for both, two processes that save to one directory at
+// once could publish half a manifest. A file size limit of 16 bytes stages a
+// disk that refuses the write; the signal sent with the refusal is ignored
+// meanwhile. Nothing is asserted while the limit holds, because it also binds
+// a file that Catch2 reports to.
+TEST_CASE("a save whose write fails removes its temporary, which no other save uses") {
   TempDir dir;
   fft::FittedPipeline loaded = fft::FittedPipeline::load_json(kManifest);
   const std::filesystem::path artifact = dir.path / "artifact";
   std::filesystem::create_directory(artifact);
   rlimit original{};
   REQUIRE(getrlimit(RLIMIT_FSIZE, &original) == 0);
-  std::string message = "the file size limit could not be set";
+  std::vector<std::string> messages(2, "the file size limit could not be set");
   {
     struct Restore {
       rlimit limit;
@@ -394,15 +400,20 @@ TEST_CASE("a save whose write fails removes its temporary") {
     rlimit lowered = original;
     lowered.rlim_cur = 16;
     if (setrlimit(RLIMIT_FSIZE, &lowered) == 0) {
-      message = "save did not throw";
-      try {
-        loaded.save(artifact.string());
-      } catch (const fft::Error& error) {
-        message = error.message;
+      for (std::string& message : messages) {
+        message = "save did not throw";
+        try {
+          loaded.save(artifact.string());
+        } catch (const fft::Error& error) {
+          message = error.message;
+        }
       }
     }
   }
-  REQUIRE(message == (artifact / "manifest.json.tmp").string() + ": failed writing");
+  for (const std::string& message : messages) {
+    REQUIRE_THAT(message, StartsWith((artifact / "manifest.json.").string()) && EndsWith(".tmp: failed writing"));
+  }
+  REQUIRE(messages.front() != messages.back());
   REQUIRE(std::filesystem::is_empty(artifact));
 }
 
@@ -411,7 +422,7 @@ TEST_CASE("save writes atomically and load names a missing manifest") {
   fft::FittedPipeline loaded = fft::FittedPipeline::load_json(kManifest);
   loaded.save((dir.path / "artifact").string());
   REQUIRE(std::filesystem::is_regular_file(dir.path / "artifact" / "manifest.json"));
-  REQUIRE_FALSE(std::filesystem::exists(dir.path / "artifact" / "manifest.json.tmp"));
+  REQUIRE(entries(dir.path / "artifact") == std::vector<std::string>{"manifest.json"});
   REQUIRE_THROWS_WITH(fft::FittedPipeline::load((dir.path / "nowhere").string()), ContainsSubstring("not found"));
 }
 
