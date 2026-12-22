@@ -119,7 +119,7 @@ make cpp-sanitize  # the C++ tests under AddressSanitizer and UndefinedBehaviorS
   group (what the test suite needs; `dev` includes it) from `uv.lock`, with the lock's own hashes. Run it after
   changing any of those versions or the lock; `test/test_release_requirements.py` fails until then. It keeps every
   other version the compiled lists hold: delete those `.txt` files first to move them too. `release.yaml` runs
-  cibuildwheel on the exact CPython its setup-python step names, 3.14.10; move it with each CPython patch release,
+  cibuildwheel on the exact CPython its setup-python step names, 3.14.11; move it with each CPython patch release,
   which Dependabot doesn't propose. The workflows pin every action by commit, and Dependabot proposes updates to them
   weekly.
 - **C++ dependencies:** `VCPKG_COMMIT` in the `Makefile` and `builtin-baseline` in `vcpkg.json` pin Arrow and
