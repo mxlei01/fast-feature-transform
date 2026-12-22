@@ -11,7 +11,16 @@ import pytest
 from hypothesis import given, settings
 from hypothesis import strategies as st
 
-from fast_feature_transform import Cast, EngineError, LabelEncoder, Pipeline
+from fast_feature_transform import (
+    Cast,
+    EngineError,
+    GroupAgg,
+    LabelEncoder,
+    Pipeline,
+    QuantileEncoder,
+    StandardScaler,
+    TargetEncoder,
+)
 from helpers import read_rows, write_parquet
 
 TWO_POW_53: int = 2**53
@@ -36,6 +45,57 @@ def test_a_numeric_id_must_be_cast_before_it_can_be_encoded(tmp_path: Path) -> N
     # 12.0 is not "12": Cast never turns a float into a string.
     with pytest.raises(EngineError, match="cannot cast a float to utf8"):
         pipeline.transform_dict({"user_id": 12.0})
+
+
+@pytest.mark.parametrize(
+    "values",
+    [
+        pa.array(["1", "2"]),
+        pa.array([True, False]),
+        pa.array([1, 2]),
+        pa.array([1.0, 2.0]),
+        pa.array([1, 2], pa.date32()),
+        pa.array([1, 2], pa.time64("us")),
+        pa.array([1, 2], pa.duration("ms")),
+        pa.array([1, 2], pa.decimal128(3)),
+        pa.array([b"1", b"2"]),
+        pa.array([[1], [2]]),
+    ],
+    ids=lambda values: str(values.type),
+)
+def test_a_refused_column_is_told_to_cast_only_where_that_works(tmp_path: Path, values: pa.Array) -> None:
+    # REGRESSION: a date, a duration or a list was told to cast first, and
+    # Cast reads none of them.
+    path: str = write_parquet(tmp_path / "in.parquet", pa.table({"x": values, "k": ["a", "b"]}))
+    casts: dict[str, list[str]] = {
+        "(cast it first)": ["i64"],
+        "(cast it to a number first)": ["i64"],
+        "(cast it to utf8 first)": ["utf8"],
+        "(cast it to an integer first, then to utf8)": ["i64", "utf8"],
+    }
+    refusals: list[str] = []
+    for step in (
+        StandardScaler(["x"]),
+        TargetEncoder("x", columns=["k"]),
+        QuantileEncoder("x", columns=["k"]),
+        GroupAgg("k", {"x": ["mean"]}),
+        LabelEncoder(["x"]),
+    ):
+        try:
+            step.fit([path])
+        except EngineError as error:
+            refusals.append(str(error))
+        else:
+            continue
+        targets: list[str] = next((casts[advice] for advice in casts if refusals[-1].endswith(advice)), [])
+        if targets:
+            Pipeline([*((f"cast-{to}", Cast({"x": to})) for to in targets), ("step", step)]).fit([path])
+            continue
+        assert "cast" not in refusals[-1]
+        for target in ("i64", "f64", "utf8"):
+            with pytest.raises(EngineError, match="which cast cannot read"):
+                Cast({"x": target}).fit([path])
+    assert refusals
 
 
 def test_cast_output_types_are_exact_and_agree_with_the_record_path(tmp_path: Path) -> None:
