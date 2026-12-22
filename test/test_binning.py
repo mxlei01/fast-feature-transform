@@ -88,6 +88,11 @@ def test_robust_scaler_interpolates_quartiles_across_an_overflowing_span(tmp_pat
     # The full range itself still cannot be represented.
     with pytest.raises(EngineError, match="fits a scale that is not finite"):
         RobustScaler(quantile_range=(0.0, 100.0)).fit([path])
+    # Both quantiles lie between the third and the fourth value here.
+    six = write_parquet(
+        tmp_path / "six.parquet", pa.table({"x": [-1.7e308, -1.6e308, -1.5e308, 0.9e308, 1.0e308, 1.1e308]})
+    )
+    assert RobustScaler(quantile_range=(45.0, 55.0)).fit([six]).scale_["x"] == pytest.approx(1.2e308)
 
 
 def test_robust_scaler_keeps_a_result_that_fits_when_a_step_towards_it_overflows(tmp_path: Path) -> None:

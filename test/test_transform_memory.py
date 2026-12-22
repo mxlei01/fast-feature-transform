@@ -319,6 +319,20 @@ def test_late_transform_failures_clean_output_and_keep_previous_memmap(tmp_path:
     assert not list(output.glob("part-*.parquet*"))
 
 
+@pytest.mark.parametrize("threads", [1, 4])
+def test_failed_transform_removes_the_parts_it_had_finished(tmp_path: Path, threads: int) -> None:
+    # Each row group is a part, and only the last one fails.
+    values = [1.0] * 11
+    good, bad = tmp_path / "good.parquet", tmp_path / "bad.parquet"
+    pq.write_table(pa.table({"x": [*values, 2.0]}), good, row_group_size=1)
+    pq.write_table(pa.table({"x": [*values, float("nan")]}), bad, row_group_size=1)
+    pipeline = Pipeline([("scale", StandardScaler(columns=["x"]))]).fit([good], threads=threads)
+    output = tmp_path / "parts"
+    with pytest.raises(EngineError, match="not finite"):
+        pipeline.transform_parquet([bad], output_dir=output)
+    assert list(output.iterdir()) == []
+
+
 def test_split_row_group_keeps_bits_nulls_and_fixed_list_values(tmp_path: Path) -> None:
     rows = 10001
     values = np.arange(rows * 128, dtype=np.int16)

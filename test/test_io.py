@@ -939,6 +939,17 @@ def test_parquet_preserves_duration_units(tmp_path: Path, unit: str, *, nested: 
     assert pa.concat_tables([pq.read_table(part) for part in parts]).equals(pa.concat_tables([table, table]))
 
 
+def test_parquet_preserves_a_duration_behind_another_field_and_column(tmp_path: Path) -> None:
+    # Neither the first column nor the first field of the struct is one.
+    wait: pa.DataType = pa.duration("ms")
+    fields: pa.DataType = pa.struct([("n", pa.int64()), ("wait", wait)])
+    visits: pa.Array = pa.array([{"n": 1, "wait": 5}, {"n": 2, "wait": None}], fields)
+    table: pa.Table = pa.table({"n": [1, 2], "visits": visits})
+    source: str = write_parquet(tmp_path / "source.parquet", table)
+    parts: list[Path] = Select(["n", "visits"]).fit([source]).transform_parquet([source], output_dir=tmp_path / "out")
+    assert pq.read_table(parts[0]).equals(table)
+
+
 def test_a_tensor_of_durations_and_a_list_view_of_text_keep_their_types(tmp_path: Path) -> None:
     # REGRESSION: the tensor came back as lists of int64, and beside a
     # duration the list view came back as one of dictionaries.
