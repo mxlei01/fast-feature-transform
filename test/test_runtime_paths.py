@@ -328,9 +328,8 @@ def _nested_strings(kind: str) -> tuple[pa.Array, int]:
 
 # REGRESSION: strings inside a list, large list, struct or map are read as a
 # dictionary in a child array, and their indices are checked as a top-level
-# column's are; strings inside a fixed-size list, and a required string of a
-# struct that may be null, are read plain, Arrow's decoder checks their
-# indices, and the column it fails on is named. A file
+# column's are; strings inside a fixed-size list are read plain, Arrow's
+# decoder checks their indices, and the column it fails on is named. A file
 # whose nested indices lay outside the dictionary used to crash
 # transform_parquet, or, inside a fixed-size list with null rows, to pass
 # through with wrong values. Here the dictionary page of the strings declares
@@ -374,7 +373,7 @@ def test_parquet_dictionary_indices_outside_a_nested_dictionary_are_refused(tmp_
     # that fails on its own is named.
     problem = (
         "column 'c' cannot be decoded: Invalid: Index not in dictionary bounds"
-        if kind in {"fixed_size_list", "fixed_size_list of structs", "struct of a required string"}
+        if kind.startswith("fixed_size_list")
         else "column 'c' has a dictionary index outside its dictionary: Index 12 out of bounds"
     )
     message = f"{corrupt}: failed to read row group 0: {problem}"
