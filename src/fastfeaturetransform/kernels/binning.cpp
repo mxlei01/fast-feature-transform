@@ -285,7 +285,9 @@ double median_at(const SpillVector<double>& sorted) {
   if (sorted.empty()) return 0.0;
   const std::size_t half = sorted.size() / 2;
   if (sorted.size() % 2 == 1) return sorted[half];
-  return (sorted[half - 1] + sorted[half]) / 2.0;
+  const double midpoint = (sorted[half - 1] + sorted[half]) / 2.0;
+  // Add halves only if the full sum overflows.
+  return std::isfinite(midpoint) ? midpoint : sorted[half - 1] / 2.0 + sorted[half] / 2.0;
 }
 
 // np.interp(x, xp, fp) for one value, with xp non-decreasing and fp the same
@@ -580,13 +582,9 @@ class RobustScale final : public Kernel {
       const int idx = batch.find(name);
       if (idx < 0) throw Error(stage + ": column '" + name + "' missing from batch");
       // The column's center and scale are the same for every row, so the two
-      // tables are read once here rather than twice per value inside
-      // scale_value().
-      const double center = centers_.at(name);
-      const double scale = scales_.at(name);
+      // tables are read once here rather than twice per value.
       batch.cols[static_cast<std::size_t>(idx)] = scale_numeric_array(
-          batch.cols[static_cast<std::size_t>(idx)], stage, name,
-          [&](double value) { return scale_value(center, scale, value); },
+          batch.cols[static_cast<std::size_t>(idx)], stage, name, scaling(name),
           [&](double value) {
             if (!std::isfinite(value)) refuse_non_finite(value, stage + ": column '" + name + "'");
           },
@@ -602,8 +600,7 @@ class RobustScale final : public Kernel {
       if (value == nullptr) throw Error(stage + ": key '" + name + "' missing from record");
       const std::optional<double> number = row_number(*value, stage, name);
       if (number.has_value() && !std::isfinite(*number)) refuse_non_finite(*number, stage + ": key '" + name + "'");
-      *value = number.has_value() ? RowValue(scale_value(centers_.at(name), scales_.at(name), *number))
-                                  : RowValue(std::monostate{});
+      *value = number.has_value() ? RowValue(scaling(name)(*number)) : RowValue(std::monostate{});
     }
     return row;
   }
@@ -650,7 +647,24 @@ class RobustScale final : public Kernel {
     return value.get<double>();
   }
 
-  double scale_value(double center, double scale, double value) const { return (value - center) / scale; }
+  // (value - center) / scale for one column, with all three multiplied by
+  // unit. The difference can overflow although the quotient fits: -1.2e308
+  // less a center of 8.9e307 does, and over a scale of 5.225e307 it is -4. So
+  // unit is a half for a center that large, which changes no bit of any other
+  // quotient. Under a scale of 1 or less such a quotient cannot fit either.
+  struct Scaling {
+    double center;
+    double scale;
+    double unit;
+    double operator()(double value) const { return (value * unit - center) / scale; }
+  };
+
+  Scaling scaling(const std::string& name) const {
+    const double center = centers_.at(name);
+    const double scale = scales_.at(name);
+    const double unit = std::fabs(center) >= 0x1p970 && scale > 1.0 ? 0.5 : 1.0;
+    return {center * unit, scale * unit, unit};
+  }
 
   std::vector<std::string> columns_;
   bool explicit_columns_ = false;
