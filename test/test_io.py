@@ -888,6 +888,27 @@ def test_nested_types_with_the_same_display_name_are_still_compared_by_field(tmp
             Select(["x"]).fit(sources, threads=2)
 
 
+@pytest.mark.parametrize("kind", ["vector", "map"])
+def test_vectors_and_maps_are_read_together_whether_or_not_a_value_may_be_null(tmp_path: Path, kind: str) -> None:
+    # REGRESSION: comparing nested types field by field also compared whether
+    # a value may be null. The printed type of a vector or a map leaves that
+    # out, and files that differed only in it were refused.
+    rows: list[Any] = [[1.0, 2.0], [3.0, 4.0]] if kind == "vector" else [[("k", 1.0)], [("k", 2.0)]]
+    files: list[str] = []
+    for nullable in (True, False):
+        value: pa.Field = pa.field("value", pa.float32(), nullable=nullable)
+        column: pa.DataType = pa.list_(value, 2) if kind == "vector" else pa.map_(pa.string(), value)
+        files.append(write_parquet(tmp_path / f"{nullable}.parquet", pa.table({"x": pa.array(rows, column)})))
+    for number, sources in enumerate((files, files[::-1])):
+        step: Select = Select(["x"]).fit(sources)
+        step.transform_parquet(sources, output_dir=tmp_path / f"parts-{number}")
+        assert pq.read_table(tmp_path / f"parts-{number}")["x"].to_pylist() == rows * 2
+        if kind == "vector":
+            step.transform_memmap(sources, output_dir=tmp_path / f"memmap-{number}")
+            written: np.ndarray = np.fromfile(tmp_path / f"memmap-{number}" / "data.mmap", np.float32)
+            np.testing.assert_array_equal(written.reshape(-1, 2), np.array(rows * 2, np.float32))
+
+
 @pytest.mark.parametrize("unit", ["s", "ms", "us", "ns"])
 @pytest.mark.parametrize("nested", [False, True])
 def test_parquet_preserves_duration_units(tmp_path: Path, unit: str, *, nested: bool) -> None:
