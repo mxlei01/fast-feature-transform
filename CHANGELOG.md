@@ -4,17 +4,24 @@
 
 Pipelines and pickles saved by 0.0.1 to 0.0.5 load in this version and answer as they do in 0.0.5, and 0.0.5 loads those
 saved by this version. The version that runs a transform decides which files it reads and the `RobustScaler` case below.
+The version that loads a pickle decides which fit a step has that was also fitted on its own (see below).
 0.0.5 raises `EngineError` when a `Cast` fitted by this version meets a duration in a file.
 
 Fixed:
 
 - Files whose vectors, lists or maps differ only in whether an element or a value may be null can be read together.
   0.0.5 raised `EngineError` for all three. Every earlier version raised it for lists, and so for the parts of a run on
-  two such files of vectors, because parts hold vectors as lists.
-- A string or bytes field that may not be null, in a struct that may, is written right. 0.0.3 to 0.0.5 refused a file
-  with "has a dictionary index outside its dictionary" if the struct was null through a whole batch of rows. In the
-  parts of every version the statistics counted no null for such a field, so a reader that looked for the rows without
-  it skipped them.
+  two such files of vectors, because parts hold vectors as lists. List views of strings in dictionary pages and in
+  delta pages can be read together too, as lists can.
+- A struct that may be null can hold a string or bytes field that may not be, and be null through a whole row group.
+  0.0.3 to 0.0.5 refused such a file with "has a dictionary index outside its dictionary", and one without dictionary
+  pages as soon as the struct was null through the first batch of a row group.
+- The statistics in a part no longer hide the rows in which such a struct is null. In every earlier version they counted
+  no null for the string, so a reader that looked for the rows without it skipped them. A part leaves these statistics
+  out now. One that an earlier version wrote keeps them until this version writes it again.
+- `transform_parquet` passes a `string_view` or `binary_view` from delta pages through in a struct that may be null. It
+  refused more than 1,024 rows in a row group, and a list of such structs always. A UUID or a tensor in a struct or list
+  passes through a file without rows and an empty row group, which were refused too.
 - `Cast` reads a duration as the integer that Parquet stores for it, the count of its unit. Parts keep a duration as
   one since 0.0.5, and no step could turn it into a number. `Cast({"wait": "i64"})` gives a second pipeline the
   integers that a part written by 0.0.4 held. The fit does not keep the unit, so a file in another unit gives other
@@ -26,23 +33,26 @@ Fixed:
 - `RobustScaler` returns the quotient wherever it fits in f64, also if the distance from the center does not. For
   -1.2e308 and three times 8.9e307 it gives -4, 0, 0 and 0, where 0.0.5 gave -inf for the first. The median of two
   values whose sum overflows is their midpoint. 1e308 and 1.2e308 have a center of 1.1e308, where the fit was refused.
-- `PowerTransformer` fits a constant column at any number of rows. It used to fit three rows of 1e300 and refuse seven.
+- `PowerTransformer` with Yeo-Johnson fits a constant column at any number of rows from two on. It used to fit three
+  rows of 1e300 and refuse seven. Box-Cox still refuses every constant column.
 - `transform_parquet` lists the output directory before it deletes an old part, and refuses a directory named like a
   part before anything is deleted. 0.0.5 had deleted the parts listed before it. An old part that something else
   removes meanwhile counts as deleted, as in 0.0.4.
 - `Pipeline.save` writes a temporary file of its own. All saves wrote `manifest.json.tmp`, and two processes that saved
-  to one directory at the same time could leave a manifest that does not load, as 219 of 2,000 such pairs did. If that
-  name was a symbolic link to `manifest.json`, the save replaced the saved pipeline with a link to itself.
+  to one directory at the same time could leave a manifest that does not load, as 219 of 2,000 such pairs did, or one
+  save raised `EngineError`. If that name was a symbolic link to `manifest.json`, the save replaced the saved pipeline
+  with a link to itself. A save that is killed leaves `manifest.json.<16 hexadecimal digits>.tmp`. Nothing reads it, and
+  no later save removes it or a `manifest.json.tmp` that an older version left.
 - A fixed-shape tensor of durations keeps its type in a part that holds no other duration, where it came back as lists
-  of integers. A list view of strings beside a duration keeps its type too, where it came back as a list view of
-  dictionaries.
-- Files whose columns are Arrow opaque types over different structs raise `EngineError`, as other nested columns do
-  since 0.0.5. Their parts read together in PyArrow gave nulls for the second file.
+  of integers. `parquet_to_memmap` refuses such a part now, as it refuses every duration. A list view of strings beside
+  a duration keeps its type too, where it came back as a list view of dictionaries.
+- Files whose columns are Arrow opaque types over structs that differ but print alike raise `EngineError`, as struct
+  columns do since 0.0.5. Their parts read together in PyArrow gave nulls for the second file.
 - Once every call has returned, a step has its newest fit. The first use of an unpickled or deep-copied pipeline used to
   put its fit on every step and nested pipeline, also on one that had been fitted on its own before the pickle was made,
   or again since then. Three overlapping fits of a pipeline that lists one step twice could leave the second one on an
-  older fit. If two pipelines that share a step are pickled together, the pickle does not say which was fitted last, and
-  the step takes the fit of each at its first use.
+  older fit. If two pipelines share a step, a pickle does not say which of them was fitted last, and the step takes the
+  fit of each unpickled one at its first use.
 - A `KeyboardInterrupt` during a fit or the first use of an unpickled pipeline no longer leaves the pipeline locked. The
   next fit could wait forever.
 
@@ -54,7 +64,7 @@ Changed:
 - A message suggests a cast only for a column type that `Cast` reads. Dates, times, decimals and lists used to get the
   advice too. For a bool or a float column, a categorical encoder names both casts that lead to utf8, and says that the
   values of a float column must be whole. A `GroupAgg` key and a memmap get the advice too.
-- The error for nested columns that differ between files says that their types print alike.
+- If the types of a nested column differ between files but print alike, the error says so.
 
 Costs more:
 
@@ -64,10 +74,6 @@ Costs more:
 - Spilled values that have left the page cache are read more slowly where they belong to a few large columns or groups,
   because their pieces alternate in the file. On an external drive of the same Mac a test program read them at 310 to
   322 MB/s, and at 770 to 867 MB/s from separate files.
-- A string that may not be null, in a struct that may, is read as text and no longer as an index into a dictionary. On
-  ten threads, 400,000 rows of 50 different strings of 2,040 characters took 1,547 MB of memory and 0.08 s, where 0.0.5
-  took 51 MB and 0.01 s. Distinct strings cost less than before. 2,000,000 of 20 characters took 122 MB and 0.09 s,
-  where 0.0.5 took 879 MB and 0.42 s.
 
 ## 0.0.5
 
@@ -78,8 +84,8 @@ again. For example, after `PolynomialFeatures(columns=["", "x"], degree=(2, 2))`
 `Select(["*x"])`. The old pipeline loads, but the selection raises `EngineError` when it asks for the missing `x`.
 Version 0.0.4 loads what this version saves. Its answers differ in those two cases, its batch path can still end the
 process on a column named `""` (see below), and its parts hold a duration as an integer. A pipeline that 0.0.4 fitted
-on such a part cannot read the parts of this version. Put `Cast({"wait": "i64"})` in front, with version 0.0.6 or
-later, and fit it again.
+on such a part cannot transform the parts of this version if a step reads the duration as a number, such as a
+`StandardScaler` on `wait`. Put `Cast({"wait": "i64"})` in front, with version 0.0.6 or later, and fit it again.
 
 Fixed:
 
