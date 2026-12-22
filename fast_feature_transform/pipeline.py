@@ -166,7 +166,7 @@ def parquet_to_memmap(X: _ParquetPaths[_PathT], *, output_dir: _StrPath | None =
     Raises:
         EngineError: If the input cannot be read or holds a string column, a
             null, a list column whose rows differ in length or are empty, or
-            a type a memmap cannot store.
+            a type a memmap cannot store. Also if the output cannot be written.
         TypeError: If X is a single path instead of a list of paths or holds
             an os.PathLike that gives bytes, or output_dir is not None and is
             neither a str nor an os.PathLike that gives a str.
@@ -416,10 +416,14 @@ class Pipeline:
                 call raises. Before writing, the run deletes files named
                 ``part-<number>.parquet`` with five or more digits and the
                 same names ending in ``.tmp``. If the directory cannot be
-                listed or a part cannot be removed, the run raises before
-                writing any new part. A run that fails while writing tries
-                to remove the parts it wrote. Each part number has the
-                width of the last part number, with at least five digits.
+                listed, or holds a directory named like a part, the run
+                raises before deleting anything. If a part cannot be deleted,
+                it raises before writing any new part, and the parts deleted
+                until then are gone. A run that fails while writing tries to
+                remove the parts it wrote. Only one process at a time may
+                write to a directory: a second one deletes the parts of the
+                first. Each part number has the width of the last part
+                number, with at least five digits.
                 Names are compared with their case: on a volume that ignores
                 case, a file whose name differs from a part's only in case is
                 not deleted, and a run that writes that part writes over it.
@@ -431,7 +435,8 @@ class Pipeline:
         Raises:
             EngineError: If the input cannot be read, does not match the fitted schema, or
                 has rows while the pipeline emits no columns, which Parquet output
-                cannot hold; ``transform_dict`` returns them.
+                cannot hold; ``transform_dict`` returns them. Also if the
+                output cannot be written.
             RuntimeError: If unfitted, or fitted as a step of a pipeline.
             TypeError: If X is a single path instead of a list of paths or
                 holds an os.PathLike that gives bytes, or output_dir is not
@@ -466,7 +471,8 @@ class Pipeline:
             EngineError: If the input cannot be read or does not match the
                 fitted schema, or the output has no columns or holds a string
                 column, a null, a list column whose rows differ in length or
-                are empty, or a type a memmap cannot store.
+                are empty, or a type a memmap cannot store. Also if the
+                output cannot be written.
             RuntimeError: If unfitted, or fitted as a step of a pipeline.
             TypeError: If X is a single path instead of a list of paths or
                 holds an os.PathLike that gives bytes, or output_dir is

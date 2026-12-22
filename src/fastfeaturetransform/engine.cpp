@@ -444,26 +444,35 @@ void reject_sources_inside(const std::vector<std::string>& sources, const std::s
 // dropped, a run that writes that part writes over it, and a later run that
 // does not write that part leaves it beside its own parts.
 void clear_parts(const std::string& dir) {
-  // REGRESSION: with write and search permission but no read permission,
-  // listing the directory fails even though writing a new part succeeds.
-  // Ignoring that failure left stale rows beside a successful run's output.
-  try {
-    for (const auto& entry : std::filesystem::directory_iterator(dir)) {
-      const auto& path = entry.path();
-      if (!is_part_file(path)) continue;
+  // The whole directory is listed before a part is removed, so a run that
+  // the listing refuses leaves the old parts complete.
+  std::vector<std::string> parts;
+  std::error_code ec;
+  std::filesystem::directory_iterator entry(dir, ec);
+  for (; !ec && entry != std::filesystem::directory_iterator(); entry.increment(ec)) {
+    const auto& path = entry->path();
+    if (!is_part_file(path)) continue;
+    std::error_code gone;  // unlink below meets whatever keeps the status from being read
+    if (std::filesystem::is_directory(entry->symlink_status(gone))) {
       // A directory in a temporary's place belongs to someone else. If
       // this run needs its name, opening that temporary will fail. A
       // directory named like a published part can itself hold stale rows,
-      // so refuse it, even when empty. unlink never removes a directory.
-      if (path.extension() == ".tmp" && std::filesystem::is_directory(entry.symlink_status())) continue;
-      if (::unlink(path.c_str()) != 0) {
-        const int error = errno;
-        throw Error(path.string() +
-                    ": cannot remove old part: " + std::error_code(error, std::generic_category()).message());
-      }
+      // so refuse it, even when empty.
+      if (path.extension() == ".tmp") continue;
+      throw Error(path.string() + ": cannot remove old part: it is a directory");
     }
-  } catch (const std::filesystem::filesystem_error& e) {
-    throw Error(dir + ": cannot inspect old parts: " + e.what());
+    parts.push_back(path.string());
+  }
+  // REGRESSION: with write and search permission but no read permission,
+  // listing the directory fails even though writing a new part succeeds.
+  // Ignoring that failure left stale rows beside a successful run's output.
+  if (ec) throw Error(dir + ": cannot inspect old parts: " + ec.message());
+  for (const std::string& part : parts) {
+    // A part that something else has removed meanwhile is gone as intended.
+    if (::unlink(part.c_str()) != 0 && errno != ENOENT) {
+      const int error = errno;
+      throw Error(part + ": cannot remove old part: " + std::error_code(error, std::generic_category()).message());
+    }
   }
 }
 
