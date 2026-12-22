@@ -72,7 +72,7 @@ TEST_CASE("supervised quantiles spill grouped values and priors exactly") {
       REQUIRE(memory->spill_files_created() > 0);
       REQUIRE(memory->peak_bytes_in_memory() <= 512);
       REQUIRE(memory->bytes_in_memory() == 0);
-      REQUIRE(memory->open_files() == 0);
+      REQUIRE(memory->temp_file() == -1);
     }
     REQUIRE(std::filesystem::is_empty(temporary.path));
   }

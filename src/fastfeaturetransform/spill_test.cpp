@@ -1,8 +1,12 @@
-// Explicit C++ tests for fit memory and spill files: FitMemory's scopes and
-// shared budget, SpillVector's reads, rewrites, appends and external sort, the
-// cap on open files, and cleanup after a failure.
+// Explicit C++ tests for fit memory and its temporary file: FitMemory's scopes
+// and shared budget, SpillVector's reads, rewrites, appends and external sort,
+// the pieces that spilled vectors have in the file, and cleanup after a failure.
 
 #include "fastfeaturetransform/spill.hpp"
+
+#include <fcntl.h>
+#include <sys/stat.h>
+#include <unistd.h>
 
 #include <catch2/catch_test_macros.hpp>
 #include <catch2/matchers/catch_matchers_string.hpp>
@@ -21,10 +25,11 @@ using fft::testing::TempDir;
 
 namespace {
 
-std::size_t file_count(const std::filesystem::path& directory) {
-  std::size_t count = 0;
-  for (const auto& entry : std::filesystem::directory_iterator(directory)) count += entry.is_regular_file();
-  return count;
+// What the system says of the open temporary file.
+struct stat status_of(const fft::FitMemory& memory) {
+  struct stat status{};
+  REQUIRE(::fstat(memory.temp_file(), &status) == 0);
+  return status;
 }
 
 template <typename T>
@@ -48,28 +53,29 @@ TEST_CASE("fit memory is lazy, shared across nested scopes, and restored on exce
     values.push_back(3.0);
     REQUIRE_FALSE(values.spilled());
     REQUIRE(first->bytes_in_memory() > 0);
-    REQUIRE(first->temp_directory().empty());
+    REQUIRE(first->temp_file() == -1);
     REQUIRE(std::filesystem::is_empty(dir.path));
     try {
       fft::FitMemoryScope inner(second);
       REQUIRE(fft::current_fit_memory() == second);
       fft::SpillVector<double> spilled;
-      spilled.push_back(4.0);
+      for (std::size_t index = 0; index < 33; ++index) {
+        REQUIRE_FALSE(spilled.spilled());  // 32 values fit in the 256 bytes a vector always has
+        spilled.push_back(4.0);
+      }
       REQUIRE(spilled.spilled());
       REQUIRE(second->bytes_in_memory() == 0);
+      REQUIRE(second->temp_file() >= 0);
       throw fft::Error("test unwind");
     } catch (const fft::Error&) {
     }
     REQUIRE(fft::current_fit_memory() == first);
     REQUIRE(first->bytes_in_memory() > 0);
-    REQUIRE(second->open_files() == 0);
-    REQUIRE(std::filesystem::is_empty(second->temp_directory()));
+    REQUIRE(second->temp_file() == -1);
+    REQUIRE(std::filesystem::is_empty(dir.path));
   }
   REQUIRE(fft::current_fit_memory() == original);
   REQUIRE(first->bytes_in_memory() == 0);
-  const auto private_directory = second->temp_directory();
-  second.reset();
-  REQUIRE_FALSE(std::filesystem::exists(private_directory));
 }
 
 TEST_CASE("spill buffers preserve floating bits through cached reads, rewrites, and ownership moves") {
@@ -111,8 +117,9 @@ TEST_CASE("spill buffers preserve floating bits through cached reads, rewrites, 
   REQUIRE_THROWS_AS(moved.back(), fft::Error);
   values.clear();
   REQUIRE(memory->bytes_in_memory() == 0);
-  REQUIRE(memory->open_files() == 0);
-  REQUIRE(std::filesystem::is_empty(memory->temp_directory()));
+  REQUIRE(memory->fallback_bytes_in_memory() == 0);
+  REQUIRE(memory->temp_file() == -1);
+  REQUIRE(std::filesystem::is_empty(dir.path));
 }
 
 TEST_CASE("spill append combines memory and disk sources in order across memory contexts") {
@@ -123,15 +130,17 @@ TEST_CASE("spill append combines memory and disk sources in order across memory 
       auto second_memory = std::make_shared<fft::FitMemory>(fft::FitMemoryOptions{second_limit, dir.path.string()});
       fft::SpillVector<std::uint64_t> first(first_memory), second(second_memory);
       std::vector<std::uint64_t> expected;
-      for (std::uint64_t index = 0; index < 75; ++index) {
-        (index < 31 ? first : second).push_back(index * index);
+      for (std::uint64_t index = 0; index < 85; ++index) {
+        (index < 41 ? first : second).push_back(index * index);
         expected.push_back(index * index);
       }
+      REQUIRE(first.spilled() == (first_limit == 0));
+      REQUIRE(second.spilled() == (second_limit == 0));
       first.append(std::move(second));
       REQUIRE(contents(first) == expected);
       REQUIRE(second.empty());
       REQUIRE(second_memory->bytes_in_memory() == 0);
-      REQUIRE(second_memory->open_files() == 0);
+      REQUIRE(second_memory->temp_file() == -1);
       REQUIRE_THROWS_AS(first.append(std::move(first)), fft::Error);
       fft::SpillVector<std::uint64_t> destination(first_memory);
       const auto files = first_memory->spill_files_created();
@@ -143,7 +152,7 @@ TEST_CASE("spill append combines memory and disk sources in order across memory 
   }
 }
 
-TEST_CASE("spill rewrite_from supports records and reuses files with no cache budget") {
+TEST_CASE("spill rewrite_from supports records and reuses its place with no cache budget") {
   struct Point {
     double value;
     std::uint64_t label;
@@ -162,6 +171,8 @@ TEST_CASE("spill rewrite_from supports records and reuses files with no cache bu
     REQUIRE(work.size() == count);
     REQUIRE(work_memory->bytes_in_memory() == 0);
     REQUIRE(work_memory->spill_files_created() == 1);
+    // The first pass takes the pieces in order, and the others use them again.
+    REQUIRE(status_of(*work_memory).st_size <= static_cast<off_t>(count * sizeof(Point)));
     bool exact = true;
     work.for_each([&](std::size_t index, Point value) {
       exact = exact && value.value == static_cast<double>(index * pass) && value.label == index;
@@ -179,11 +190,10 @@ TEST_CASE("spill rewrite_from supports records and reuses files with no cache bu
   work.rewrite_from(source, [](std::size_t index, double value) { return Point{value, index}; });
   REQUIRE(work.size() == count + 1);
   REQUIRE(work.back().value == 123.0);
-  REQUIRE(work_memory->spill_files_created() == 2);
-  REQUIRE(file_count(work_memory->temp_directory()) == 1);
+  REQUIRE(work_memory->spill_files_created() == 2);  // clearing the only spilled vector closed the first
 }
 
-TEST_CASE("external spill sort merges multiple passes with bounded files and exact ranks") {
+TEST_CASE("external spill sort merges multiple passes in one file with exact ranks") {
   TempDir dir;
   auto memory = std::make_shared<fft::FitMemory>(fft::FitMemoryOptions{65536, dir.path.string()});
   fft::SpillVector<std::uint64_t> values(memory);
@@ -201,9 +211,7 @@ TEST_CASE("external spill sort merges multiple passes with bounded files and exa
   std::sort(expected.begin(), expected.end());
   REQUIRE(values.spilled());
   values.sort();
-  REQUIRE(memory->spill_files_created() == 2);
-  REQUIRE(memory->open_files() == 1);
-  REQUIRE(file_count(memory->temp_directory()) == 1);
+  REQUIRE(memory->spill_files_created() == 1);
   REQUIRE(memory->peak_bytes_in_memory() <= 65536);
   bool exact = true;
   values.for_each([&](std::size_t index, std::uint64_t value) { exact = exact && value == expected[index]; });
@@ -218,6 +226,8 @@ TEST_CASE("external spill sort merges multiple passes with bounded files and exa
   values.for_each(
       [&](std::size_t index, std::uint64_t value) { exact = exact && value == expected[count - index - 1]; });
   REQUIRE(exact);
+  // Every pass writes all values to a second place, which both sorts share.
+  REQUIRE(status_of(*memory).st_size < static_cast<off_t>(count * sizeof(std::uint64_t) * 5 / 2));
 }
 
 TEST_CASE("spill sort preserves finite double ordering for subnormals and extremes") {
@@ -233,39 +243,114 @@ TEST_CASE("spill sort preserves finite double ordering for subnormals and extrem
                                1.0,
                                std::nextafter(1.0, 0.0),
                                0.0};
+  for (int index = 0; index < 32; ++index) expected.push_back(-index);  // more than a buffer keeps in memory
   for (double value : expected) values.push_back(value);
+  REQUIRE(values.spilled());
   values.sort();
   std::sort(expected.begin(), expected.end());
   REQUIRE(contents(values) == expected);
 }
 
-TEST_CASE("many grouped spill buffers share at most eight open descriptors and clean up") {
+TEST_CASE("many grouped spill buffers share one private file without a name") {
+  // REGRESSION: each spilled vector had a file of its own. A grouped median
+  // has one vector per group, column and thread, and a fit of a second took
+  // minutes to make and remove the files.
   TempDir dir;
   auto memory = std::make_shared<fft::FitMemory>(fft::FitMemoryOptions{0, dir.path.string()});
-  std::vector<fft::SpillVector<std::uint64_t>> groups;
-  for (std::size_t group = 0; group < 96; ++group) {
-    groups.emplace_back(memory);
-    groups.back().push_back(group);
-    REQUIRE(memory->open_files() <= 8);
+  std::vector<fft::SpillVector<std::uint64_t>> groups(96);
+  for (auto& group : groups) group = fft::SpillVector<std::uint64_t>(memory);
+  // The groups grow in turns, so their pieces alternate in the file.
+  constexpr std::uint64_t count = 700;
+  for (std::uint64_t index = 0; index < count; ++index) {
+    for (std::size_t group = 0; group < groups.size(); ++group) groups[group].push_back(group * count + index);
   }
-  REQUIRE(memory->spill_files_created() == groups.size());
-  REQUIRE(file_count(memory->temp_directory()) == groups.size());
-  const auto permissions = std::filesystem::status(memory->temp_directory()).permissions();
-  REQUIRE((permissions & (std::filesystem::perms::group_all | std::filesystem::perms::others_all)) ==
-          std::filesystem::perms::none);
-  for (std::size_t group = 0; group < groups.size(); ++group) {
-    groups[group].push_back(group + 1000);
-    REQUIRE(contents(groups[group]) == std::vector<std::uint64_t>{group, group + 1000});
-    REQUIRE(groups[group].front() == group);
-    REQUIRE(groups[group].back() == group + 1000);
-    REQUIRE(memory->open_files() <= 8);
-  }
-  const auto private_directory = memory->temp_directory();
-  memory.reset();  // buffers retain the context until the final owner releases it
-  REQUIRE(std::filesystem::exists(private_directory));
-  groups.clear();
-  REQUIRE_FALSE(std::filesystem::exists(private_directory));
+  REQUIRE(memory->spill_files_created() == 1);
+  // A killed process leaves nothing behind, because the file has no name.
   REQUIRE(std::filesystem::is_empty(dir.path));
+  REQUIRE(status_of(*memory).st_nlink == 0);
+  REQUIRE((status_of(*memory).st_mode & (S_IRWXG | S_IRWXO)) == 0);
+  const int descriptor = memory->temp_file();
+  REQUIRE((::fcntl(descriptor, F_GETFD) & FD_CLOEXEC) != 0);
+  for (std::size_t group = 0; group < groups.size(); ++group) {
+    std::vector<std::uint64_t> expected;
+    for (std::uint64_t index = 0; index < count; ++index) expected.push_back(group * count + index);
+    REQUIRE(contents(groups[group]) == expected);
+    groups[group].sort(std::greater<>{});
+    REQUIRE(groups[group].front() == expected.back());
+    REQUIRE(groups[group].back() == expected.front());
+    REQUIRE(groups[group][count / 2] == expected[count - count / 2 - 1]);
+  }
+  memory.reset();  // buffers retain the context until the final owner releases it
+  REQUIRE(groups.back().front() == groups.size() * count - 1);
+  groups.clear();
+  REQUIRE(::fcntl(descriptor, F_GETFD) == -1);
+  REQUIRE(std::filesystem::is_empty(dir.path));
+}
+
+TEST_CASE("the place of a spilled buffer is used again") {
+  // Each sort writes all values to a second place. Without reuse the file
+  // would grow by that for every group.
+  TempDir dir;
+  auto memory = std::make_shared<fft::FitMemory>(fft::FitMemoryOptions{0, dir.path.string()});
+  {
+    fft::SpillVector<std::uint64_t> alone(memory);
+    for (std::uint64_t index = 0; index < 1000; ++index) alone.push_back(index);
+  }
+  REQUIRE(memory->temp_file() == -1);  // the next buffer starts a new file, which has no place to use again
+  fft::SpillVector<std::uint64_t> kept(memory);
+  for (std::uint64_t index = 0; index < 1000; ++index) kept.push_back(index);
+  std::vector<std::uint64_t> expected;
+  for (std::uint64_t index = 0; index < 5000; ++index) expected.push_back(index * index);
+  off_t size = 0;
+  for (std::size_t round = 0; round < 50; ++round) {
+    // Two at a time, so that a place given to both would show.
+    fft::SpillVector<std::uint64_t> values(memory), others(memory);
+    for (const std::uint64_t value : expected) {
+      values.push_back(value);
+      others.push_back(~value);
+    }
+    REQUIRE(contents(values) == expected);
+    others.rewrite([](std::size_t, std::uint64_t value) { return ~value; });
+    REQUIRE(contents(others) == expected);
+    if (round == 0) size = status_of(*memory).st_size;
+    REQUIRE(status_of(*memory).st_size == size);
+  }
+  REQUIRE(kept.size() == 1000);
+  kept.for_each([](std::size_t index, std::uint64_t value) { REQUIRE(value == index); });
+}
+
+TEST_CASE("a spill file reads back what was written at any offset and length") {
+  TempDir dir;
+  auto memory = std::make_shared<fft::FitMemory>(fft::FitMemoryOptions{0, dir.path.string()});
+  fft::SpillFile file(memory);
+  fft::SpillFile other(memory);
+  std::vector<std::byte> expected(600000);
+  for (std::size_t index = 0; index < expected.size(); ++index) {
+    expected[index] = static_cast<std::byte>(index * 31 + index / 4096);
+  }
+  // Pieces start at 0, 512, 1024, 1536, 2048, 3072, 4096, 6144 and so on, and
+  // from 256 KiB on at every 128 KiB. Lengths of 1 to 3000 bytes cover parts
+  // of a piece, whole pieces and several of them.
+  const std::vector<std::byte> noise(1000, std::byte{0xff});
+  for (std::size_t offset = 0, length = 1; offset < expected.size(); offset += length, length = length * 7 % 3001) {
+    length = std::min(length, expected.size() - offset);
+    file.write(offset, std::span(expected).subspan(offset, length));
+    other.write(offset, noise);
+  }
+  for (const std::size_t start : {0, 512, 1536, 2048, 3072, 49152, 196608, 262144, 393216, 524288}) {
+    for (const std::size_t offset : {start, start + 1, start + 511}) {
+      for (const std::size_t length : {std::size_t{1}, std::size_t{512}, std::size_t{4096}, std::size_t{75000}}) {
+        std::vector<std::byte> bytes(length);
+        file.read(offset, bytes);
+        REQUIRE(std::equal(bytes.begin(), bytes.end(), expected.begin() + static_cast<std::ptrdiff_t>(offset)));
+      }
+    }
+  }
+  std::vector<std::byte> all(expected.size());
+  file.read(0, all);
+  REQUIRE(all == expected);
+  std::vector<std::byte> bytes(8);
+  REQUIRE_THROWS_WITH(file.read(1 << 20, bytes), ContainsSubstring("read past the end of a buffer"));
 }
 
 TEST_CASE("spill append caches stay small and exhausted targets retain fixed per-group buffers") {
@@ -284,24 +369,22 @@ TEST_CASE("spill append caches stay small and exhausted targets retain fixed per
   std::vector<fft::SpillVector<std::uint64_t>> groups;
   for (std::size_t group = 0; group < 12; ++group) {
     groups.emplace_back(exhausted);
-    for (std::uint64_t index = 0; index < 7; ++index) groups.back().push_back(index);
+    for (std::uint64_t index = 0; index < 32; ++index) groups.back().push_back(index);
   }
   const auto fallback_bytes = fft::spill_detail::fallback_bytes * groups.size();
   REQUIRE(exhausted->bytes_in_memory() == 0);
   REQUIRE(exhausted->fallback_bytes_in_memory() == fallback_bytes);
-  // Tiny appends are buffered in memory, even when the memory limit is zero.
-  for (const auto& entry : std::filesystem::directory_iterator(exhausted->temp_directory())) {
-    REQUIRE(entry.file_size() == 0);
-  }
-  // A group's 256-byte buffer holds 32 values, so 96 of the 100 reach its file.
-  for (std::uint64_t index = 7; index < 100; ++index) {
+  // A group keeps its first 32 values in memory, even when the memory limit is
+  // zero, and makes no file for them.
+  REQUIRE(exhausted->spill_files_created() == 0);
+  for (std::uint64_t index = 32; index < 100; ++index) {
     for (auto& group : groups) group.push_back(index);
   }
+  // Once spilled, it keeps one buffer of the same size. Both exist for a
+  // moment when it doubles its values from 16 to 32 or spills.
+  REQUIRE(exhausted->spill_files_created() == 1);
   REQUIRE(exhausted->fallback_bytes_in_memory() == fallback_bytes);
-  REQUIRE(exhausted->peak_fallback_bytes_in_memory() == fallback_bytes);
-  for (const auto& entry : std::filesystem::directory_iterator(exhausted->temp_directory())) {
-    REQUIRE(entry.file_size() == 96 * sizeof(std::uint64_t));
-  }
+  REQUIRE(exhausted->peak_fallback_bytes_in_memory() <= fallback_bytes + fft::spill_detail::fallback_bytes);
   for (auto& group : groups) {
     std::uint64_t total = 0;
     group.for_each([&](std::size_t, std::uint64_t value) { total += value; });
@@ -313,8 +396,7 @@ TEST_CASE("spill append caches stay small and exhausted targets retain fixed per
   REQUIRE(exhausted->fallback_bytes_in_memory() == fallback_bytes - fft::spill_detail::fallback_bytes);
   groups.clear();
   REQUIRE(exhausted->fallback_bytes_in_memory() == 0);
-  REQUIRE(exhausted->open_files() == 0);
-  REQUIRE(std::filesystem::is_empty(exhausted->temp_directory()));
+  REQUIRE(exhausted->temp_file() == -1);
 }
 
 TEST_CASE("worker scopes enforce one RAM budget across independently owned buffers") {
@@ -343,31 +425,35 @@ TEST_CASE("worker scopes enforce one RAM budget across independently owned buffe
   REQUIRE(memory->peak_bytes_in_memory() <= 4096);
   REQUIRE(memory->bytes_in_memory() == 0);
   REQUIRE(memory->fallback_bytes_in_memory() == 0);
-  REQUIRE(memory->spill_files_created() >= 4);
-  REQUIRE(memory->open_files() == 0);
-  REQUIRE(std::filesystem::is_empty(memory->temp_directory()));
+  REQUIRE(memory->spill_files_created() >= 1);
+  REQUIRE(memory->temp_file() == -1);
 }
 
 TEST_CASE("spill failures identify the temporary path and leave no retained files") {
   TempDir dir;
-  auto invalid = std::make_shared<fft::FitMemory>(fft::FitMemoryOptions{0, (dir.path / "missing").string()});
+  const std::string missing = (dir.path / "missing").string();
+  auto invalid = std::make_shared<fft::FitMemory>(fft::FitMemoryOptions{0, missing});
   fft::SpillVector<double> cannot_create(invalid);
-  REQUIRE_THROWS_WITH(cannot_create.push_back(1.0), ContainsSubstring("create temporary directory"));
+  for (std::size_t index = 0; index < 32; ++index) cannot_create.push_back(1.0);
+  for (int attempt = 0; attempt < 2; ++attempt) {
+    REQUIRE_THROWS_WITH(cannot_create.push_back(1.0),
+                        ContainsSubstring("create temporary file in '" + missing + "': No such file or directory"));
+  }
+  REQUIRE(cannot_create.size() == 32);
+  REQUIRE(invalid->temp_file() == -1);
+  cannot_create.clear();
   REQUIRE(invalid->bytes_in_memory() == 0);
-  REQUIRE(invalid->temp_directory().empty());
-  REQUIRE(cannot_create.empty());
+  REQUIRE(invalid->fallback_bytes_in_memory() == 0);
   auto memory = std::make_shared<fft::FitMemory>(fft::FitMemoryOptions{0, dir.path.string()});
   {
     fft::SpillVector<double> values(memory);
-    values.push_back(1.0);
+    for (std::size_t index = 0; index < 33; ++index) values.push_back(1.0);
     values.rewrite([](std::size_t, double value) { return value; });  // flush and invalidate the append cache
-    const auto path = std::filesystem::directory_iterator(memory->temp_directory())->path();
-    std::filesystem::resize_file(path, 0);
+    REQUIRE(::ftruncate(memory->temp_file(), 0) == 0);
     REQUIRE_THROWS_WITH(values.front(), ContainsSubstring("unexpected end of file"));
-    REQUIRE_THROWS_WITH(values.front(), ContainsSubstring(path.string()));
+    REQUIRE_THROWS_WITH(values.front(), ContainsSubstring((dir.path / "fast-feature-transform-fit-").string()));
   }
-  REQUIRE(memory->open_files() == 0);
-  REQUIRE(std::filesystem::is_empty(memory->temp_directory()));
+  REQUIRE(memory->temp_file() == -1);
   {
     fft::SpillFile file(memory);
     std::array<std::byte, 8> bytes{};
@@ -376,7 +462,7 @@ TEST_CASE("spill failures identify the temporary path and leave no retained file
     REQUIRE_THROWS_WITH(file.write(std::numeric_limits<std::size_t>::max(), bytes),
                         ContainsSubstring("offset overflow"));
   }
-  REQUIRE(std::filesystem::is_empty(memory->temp_directory()));
+  REQUIRE(std::filesystem::is_empty(dir.path));
 }
 
 TEST_CASE("failed cached spill reads remain invalid on retries") {
@@ -390,8 +476,7 @@ TEST_CASE("failed cached spill reads remain invalid on retries") {
     REQUIRE(memory->fallback_bytes_in_memory() == 0);
     values.rewrite([](std::size_t, std::uint64_t value) { return value; });
     REQUIRE(values.front() == 0);  // a successful cached page precedes the failing page
-    const auto path = std::filesystem::directory_iterator(memory->temp_directory())->path();
-    std::filesystem::resize_file(path, 40 * sizeof(std::uint64_t));
+    REQUIRE(::ftruncate(memory->temp_file(), 40 * sizeof(std::uint64_t)) == 0);
     // Page 32..63 is partly readable. Neither a first failure nor a later retry
     // may mark its incomplete range valid or return stale bytes from page zero.
     REQUIRE_THROWS_WITH(values[50], ContainsSubstring("unexpected end of file"));
@@ -401,5 +486,5 @@ TEST_CASE("failed cached spill reads remain invalid on retries") {
   }
   REQUIRE(memory->bytes_in_memory() == 0);
   REQUIRE(memory->fallback_bytes_in_memory() == 0);
-  REQUIRE(memory->open_files() == 0);
+  REQUIRE(memory->temp_file() == -1);
 }

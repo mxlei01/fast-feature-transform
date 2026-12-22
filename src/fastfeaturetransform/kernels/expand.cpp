@@ -1171,7 +1171,7 @@ class Likelihood {
     }
     // Cache the exact Jacobian terms, retaining the input sign. Their sign
     // also identifies the Yeo-Johnson branch, so each objective needs one
-    // sequential source pass instead of zipping two spilled files. Negative
+    // sequential source pass instead of zipping two spilled buffers. Negative
     // zero still takes the nonnegative branch and retains log1p(-0.0).
     logs_.rewrite_from(values, [](std::size_t, double value) {
       return std::copysign(std::log1p(value >= 0.0 ? value : -value), value);

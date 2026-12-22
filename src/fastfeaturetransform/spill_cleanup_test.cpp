@@ -2,6 +2,9 @@
 // failure, as a program of its own: it replaces the global allocation
 // functions, so never link it into fft_tests or a sanitizer build, where the
 // replacements would reach unrelated tests and the sanitizers' allocator hooks.
+#include <fcntl.h>
+
+#include <array>
 #include <cstddef>
 #include <cstdio>
 #include <cstdlib>
@@ -9,6 +12,7 @@
 #include <initializer_list>
 #include <memory>
 #include <new>
+#include <optional>
 #include <stdexcept>
 
 #include "fastfeaturetransform/spill.hpp"
@@ -37,7 +41,7 @@ struct PrimaryFailure {
 
 void check_cleanup(bool inject_failure, bool unwinding) {
   fastfeaturetransform::testing::TempDir temporary;
-  std::filesystem::path spill_directory;
+  int descriptor = -1;
   std::weak_ptr<fastfeaturetransform::FitMemory> lifetime;
   rejected_allocations = 0;
   bool caught_primary = false;
@@ -45,16 +49,17 @@ void check_cleanup(bool inject_failure, bool unwinding) {
     AllocationFailure failure;
     auto memory = std::make_shared<fastfeaturetransform::FitMemory>(
         fastfeaturetransform::FitMemoryOptions{0, temporary.path.string()});
-    {
-      fastfeaturetransform::SpillFile file(memory);
-    }
-    spill_directory = memory->temp_directory();
     lifetime = memory;
-    if (spill_directory.empty() || !std::filesystem::is_directory(spill_directory))
-      throw std::runtime_error("spill directory was not created");
+    // The first of these to go lists its place as free, which allocates, and
+    // the last one closes the temporary file.
+    std::array<std::optional<fastfeaturetransform::SpillFile>, 2> files;
+    for (auto& file : files) file.emplace(memory).write(0, std::array<std::byte, 8>{});
+    descriptor = memory->temp_file();
+    if (descriptor < 0) throw std::runtime_error("temporary file was not created");
 
     if (inject_failure) failure.arm();
     if (unwinding) throw PrimaryFailure{17};
+    for (auto& file : files) file.reset();
     memory.reset();
   } catch (const PrimaryFailure& error) {
     caught_primary = error.value == 17;
@@ -64,10 +69,8 @@ void check_cleanup(bool inject_failure, bool unwinding) {
   if (!lifetime.expired()) throw std::runtime_error("cleanup retained the fit context");
   if (inject_failure != (rejected_allocations != 0))
     throw std::runtime_error("cleanup allocation fault was not exercised as requested");
-  if (!inject_failure && std::filesystem::exists(spill_directory))
-    throw std::runtime_error("ordinary cleanup left its private directory behind");
-  // An allocation failure can leave the private directory behind. The outer
-  // fixture removes it now that allocation is available again.
+  if (::fcntl(descriptor, F_GETFD) != -1) throw std::runtime_error("cleanup left the temporary file open");
+  if (!std::filesystem::is_empty(temporary.path)) throw std::runtime_error("cleanup left a file behind");
 }
 
 }  // namespace

@@ -876,7 +876,7 @@ TEST_CASE("group medians spill exact values under one shared worker budget") {
     REQUIRE(memory->spill_files_created() > 0);
     REQUIRE(memory->peak_bytes_in_memory() <= 512);
     REQUIRE(memory->bytes_in_memory() == 0);
-    REQUIRE(memory->open_files() == 0);
+    REQUIRE(memory->temp_file() == -1);
   }
   REQUIRE(std::filesystem::is_empty(temporary.path));
 }
@@ -889,12 +889,23 @@ TEST_CASE("group_agg keeps integer medians exact through a spill and merge") {
   const int64_t low = std::numeric_limits<int64_t>::min();
   const fft::Schema schema{{{"k", "utf8"}, {"n", "i64"}, {"f", "f64"}}};
   const nlohmann::json params{{"key", "k"}, {"aggs", {{"n", {"median"}}, {"f", {"median"}}}}};
-  const fft::Batch a =
-      make_batch({"k", "n", "f"}, {utf8_column({"a", "b"}), numeric_column<arrow::Int64Type>({low, high}),
-                                   numeric_column<arrow::DoubleType>({1.0, 2.0})});
-  const fft::Batch b =
-      make_batch({"k", "n", "f"}, {utf8_column({"b", "a"}), numeric_column<arrow::Int64Type>({high, high}),
-                                   numeric_column<arrow::DoubleType>({4.0, 8.0})});
+  // Forty rows per key and batch are more than a buffer keeps in memory.
+  constexpr std::size_t rows = 40;
+  const auto pairs = [&](const std::string& key_1, const std::string& key_2, int64_t n_1, int64_t n_2, double f_1,
+                         double f_2) {
+    std::vector<std::optional<std::string>> keys;
+    std::vector<std::optional<int64_t>> integers;
+    std::vector<std::optional<double>> floats;
+    for (std::size_t row = 0; row < rows; ++row) {
+      keys.insert(keys.end(), {key_1, key_2});
+      integers.insert(integers.end(), {n_1, n_2});
+      floats.insert(floats.end(), {f_1, f_2});
+    }
+    return make_batch({"k", "n", "f"}, {utf8_column(keys), numeric_column<arrow::Int64Type>(integers),
+                                        numeric_column<arrow::DoubleType>(floats)});
+  };
+  const fft::Batch a = pairs("a", "b", low, high, 1.0, 2.0);
+  const fft::Batch b = pairs("b", "a", high, high, 4.0, 8.0);
   const auto expected = fit_group_agg(params, schema, {a, b})->state();
   REQUIRE(expected.at("values").at("n_median") == nlohmann::json({-0.5, static_cast<double>(high)}));
   REQUIRE(expected.at("values").at("f_median") == nlohmann::json({4.5, 3.0}));
@@ -903,7 +914,7 @@ TEST_CASE("group_agg keeps integer medians exact through a spill and merge") {
   fft::FitMemoryScope scope(memory);
   REQUIRE(fit_group_agg(params, schema, {b, a})->state() == expected);
   REQUIRE(memory->spill_files_created() > 0);
-  REQUIRE(memory->open_files() == 0);
+  REQUIRE(memory->temp_file() == -1);
 }
 
 TEST_CASE("group_agg validates its params") {

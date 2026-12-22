@@ -12,6 +12,7 @@
 #include <catch2/matchers/catch_matchers_string.hpp>
 #include <cmath>
 #include <cstdint>
+#include <exception>
 #include <limits>
 #include <string>
 #include <string_view>
@@ -83,22 +84,25 @@ std::unique_ptr<fft::Kernel> fitted_with_budget(const std::string& id, const nlo
   auto memory = std::make_shared<fft::FitMemory>(options);
   fft::FitMemoryScope scope(memory);
   auto kernel = resolved(id, params, schema);
-  std::vector<std::unique_ptr<fft::AccState>> states;
-  for (const fft::Batch& batch : batches) {
-    states.push_back(kernel->make_state());
-    kernel->consume(*states.back(), batch);
-  }
-  if (expect_spill) {
-    REQUIRE(memory->spill_files_created() > 0);
-    bool found_file = false;
-    for (const auto& entry : std::filesystem::recursive_directory_iterator(temp_dir)) {
-      found_file = found_file || entry.is_regular_file();
+  std::exception_ptr failure;
+  try {
+    std::vector<std::unique_ptr<fft::AccState>> states;
+    for (const fft::Batch& batch : batches) {
+      states.push_back(kernel->make_state());
+      kernel->consume(*states.back(), batch);
     }
-    REQUIRE(found_file);
+    if (expect_spill) {
+      REQUIRE(memory->temp_file() >= 0);
+      REQUIRE(std::filesystem::is_empty(temp_dir));  // the open file has no name
+    }
+    kernel->finalize(std::move(states));
+  } catch (...) {
+    failure = std::current_exception();
   }
-  kernel->finalize(std::move(states));
+  REQUIRE(memory->temp_file() == -1);  // a failed fit closes its file too
   REQUIRE(memory->peak_bytes_in_memory() <= bytes);
   REQUIRE(memory->bytes_in_memory() == 0);
+  if (failure) std::rethrow_exception(failure);
   return kernel;
 }
 
@@ -121,7 +125,7 @@ void batch_bits_equal(const fft::Batch& left, const fft::Batch& right) {
 
 }  // namespace
 
-TEST_CASE("spline quantile fitting spills exact ranks and releases temporary files") {
+TEST_CASE("spline quantile fitting spills exact ranks and closes the temporary file") {
   fft::testing::TempDir temp;
   std::vector<std::optional<double>> values;
   for (int i = 0; i < 4099; ++i) {
@@ -186,7 +190,7 @@ TEST_CASE("power fitting spills raw logs and objective scratch without changing 
   }
 }
 
-TEST_CASE("expansion fit spill files are removed after validation failures") {
+TEST_CASE("expansion fits close the temporary file after validation failures") {
   fft::testing::TempDir temp;
   const fft::Schema schema{{{"x", "f64"}}};
   const nlohmann::json box{{"columns", {"x"}}, {"method", "box-cox"}};
