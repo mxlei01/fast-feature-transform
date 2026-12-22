@@ -499,6 +499,10 @@ _Binding = tuple[_core.FittedPipeline, str, bool]
 
 # Held while a step compares the fit it has with another and takes that one.
 _STEP_LOCK: threading.RLock = threading.RLock()
+# A process forked while another thread holds the lock has no thread that
+# releases it, and would wait for good at the next step it binds. A fork
+# therefore waits for the lock, and both processes release it.
+os.register_at_fork(before=_STEP_LOCK.acquire, after_in_parent=_STEP_LOCK.release, after_in_child=_STEP_LOCK.release)
 
 
 class Transformer:
@@ -813,14 +817,16 @@ class Transformer:
 
         """
 
-        def bind() -> None:
+        def bind() -> Any:
             # REGRESSION: a fit made since a pipeline was unpickled stays, and
             # so does a fit of its own that the step was pickled with. The
             # first use of the pipeline used to replace both by its older one.
             if self._binding is not None and _is_older_fit(handle, self._binding[0], own=self._binding[2]):
-                return
+                return None
+            old: Any = (self._binding, self._state_cache)
             self._binding = (handle, stage, standalone)
-            self._state_cache = None  # releases the old fit's state
+            self._state_cache = None
+            return old  # freeing a large fit takes a while, so not under the lock
 
         # REGRESSION: a fit on another thread could end after the comparison,
         # and the older fit was then stored over it.

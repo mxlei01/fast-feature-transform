@@ -17,6 +17,7 @@ import subprocess  # nosec B404
 import sys
 import tempfile
 import threading
+import warnings
 from collections.abc import Callable, Iterator
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -2932,6 +2933,50 @@ def test_a_step_keeps_the_fit_of_its_own_that_it_is_pickled_with(tmp_path: Path,
         assert root.transform_dict({"u": "b"}) == {"u": 2}
         assert encoder.label_maps_ == {"u": {"b": 1, "c": 2}}
         assert step.transform_dict({"u": "b"}) == {"u": 1}
+
+
+@pytest.mark.parametrize("nested_first", [False, True])
+def test_a_step_that_a_pickle_shares_with_a_refitted_nested_pipeline_gets_both_fits(
+    tmp_path: Path, nested_first: bool
+) -> None:
+    # REGRESSION: a pickle of 0.0.4 holds one object for a step that is in a
+    # nested pipeline and beside it. The nested pipeline here was fitted again
+    # after the whole one. Each place reports the fit that it runs with.
+    paths: list[Path] = [tmp_path / f"{number}.parquet" for number in range(2)]
+    for number, path in enumerate(paths):
+        pq.write_table(pa.table({"x": [10.0 * number, 10.0 * number + 2.0]}), path)
+    scaler: StandardScaler = StandardScaler(["x"], with_mean=False)
+    nested: Pipeline = Pipeline([("scale", scaler)])
+    steps: list[tuple[str, Transformer | Pipeline]] = [("nested", nested), ("beside", scaler)]
+    root: Pipeline = Pipeline(steps if nested_first else steps[::-1]).fit([paths[0]], threads=1)
+    nested.fit([paths[1]], threads=1)
+    nested._steps = [("scale", root["beside"])]
+    root = pickle.loads(pickle.dumps(root))
+    assert root["beside"].mean_ == {"x": 1.0}
+    nested = root["nested"]
+    assert nested["scale"].mean_ == {"x": 11.0}
+    assert json.loads(nested.stages_state())["scale"]["means"] == {"x": 11.0}
+
+
+def test_a_process_forked_while_another_thread_binds_a_step_can_bind_one() -> None:
+    # The child has a copy of the lock, and no copy of the thread that holds it.
+    taken, fork_ended = threading.Event(), threading.Event()
+
+    def bind() -> None:
+        with transformers._STEP_LOCK:
+            taken.set()
+            fork_ended.wait(0.2)
+
+    thread: threading.Thread = threading.Thread(target=bind, daemon=True)
+    thread.start()
+    assert taken.wait(_WAIT)
+    with warnings.catch_warnings(action="ignore", category=DeprecationWarning):  # a fork beside another thread
+        child: int = os.fork()
+    if child == 0:
+        os._exit(0 if transformers._STEP_LOCK.acquire(timeout=5) else 1)
+    fork_ended.set()
+    thread.join(_WAIT)
+    assert os.waitstatus_to_exitcode(os.waitpid(child, 0)[1]) == 0
 
 
 @pytest.mark.parametrize("nested", [False, True])

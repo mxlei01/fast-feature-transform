@@ -765,8 +765,12 @@ class Pipeline:
         self._bind_lock = threading.RLock()
         self._fits = ()
 
-    def _ensure_bound(self) -> _PipelineBinding:
+    def _ensure_bound(self, seen: set[int] | None = None) -> _PipelineBinding:
         """Load a deferred (unpickled) saved pipeline and bind every step to it, once.
+
+        Args:
+            seen: Ids of the steps already bound in the tree that holds this
+                pipeline, or None if no larger pipeline is being bound.
 
         Returns:
             The binding, read once after any load, so it holds no manifest.
@@ -780,7 +784,8 @@ class Pipeline:
             _, prefix, manifest = self._binding
             if manifest is None:  # another thread has loaded or fitted it meanwhile
                 return self._binding
-            return self._bind_stages(_unpickled_fit(manifest), prefix=prefix, reading=None, seen=set())
+            ids: set[int] = set() if seen is None else seen
+            return self._bind_stages(_unpickled_fit(manifest), prefix=prefix, reading=None, seen=ids)
 
         return _holding(self._bind_lock, load)
 
@@ -872,7 +877,7 @@ class Pipeline:
         current, own_prefix, manifest = self._binding
         fitted: bool = current is not None or manifest is not None
         if _is_older_fit(handle, current, own=fitted and prefix != "" and own_prefix == ""):
-            return self._ensure_bound()
+            return self._ensure_bound(seen)
         steps: list[Step] = self._steps if reading is None else reading[id(self)][1]
         # REGRESSION: each occurrence has its own binding, even when
         # restoring a pickle that holds one object under two names. The
