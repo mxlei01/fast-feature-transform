@@ -608,8 +608,9 @@ class Pipeline:
 
         The manifest is written to a temporary file beside it and renamed over
         it, so a load reads a whole manifest: the previous one or the new one.
-        Of several saves to one directory at the same time, the last to end
-        stays. A save that is killed can leave its temporary file, named
+        Of several saves to one directory at the same time, the one renamed
+        last stays, which need not be the save that returns last. A save that
+        is killed can leave its temporary file, named
         ``manifest.json.<16 hexadecimal digits>.tmp``, which nothing reads.
 
         Args:

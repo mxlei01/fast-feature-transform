@@ -292,16 +292,18 @@ TEST_CASE("the place of a spilled buffer is used again") {
   // would grow by that for every group.
   TempDir dir;
   auto memory = std::make_shared<fft::FitMemory>(fft::FitMemoryOptions{0, dir.path.string()});
+  off_t size = 0;
   {
     fft::SpillVector<std::uint64_t> alone(memory);
     for (std::uint64_t index = 0; index < 1000; ++index) alone.push_back(index);
+    size = status_of(*memory).st_size;
   }
   REQUIRE(memory->temp_file() == -1);  // the next buffer starts a new file, which has no place to use again
   fft::SpillVector<std::uint64_t> kept(memory);
   for (std::uint64_t index = 0; index < 1000; ++index) kept.push_back(index);
+  REQUIRE(status_of(*memory).st_size == size);  // the new file is used from its start
   std::vector<std::uint64_t> expected;
   for (std::uint64_t index = 0; index < 5000; ++index) expected.push_back(index * index);
-  off_t size = 0;
   for (std::size_t round = 0; round < 50; ++round) {
     // Two at a time, so that a place given to both would show.
     fft::SpillVector<std::uint64_t> values(memory), others(memory);
