@@ -554,6 +554,17 @@ def test_power_transform_method_rules(numbers: list[str], tmp_path: Path) -> Non
         PowerTransformer(columns=["device"]).fit(numbers)
 
 
+@pytest.mark.parametrize("rows", [3, 7, 14])
+@pytest.mark.parametrize("value", [1e300, -1e300])
+def test_power_transform_fits_a_huge_constant_column_of_any_length(tmp_path: Path, value: float, rows: int) -> None:
+    # REGRESSION: the mean of seven or fourteen copies of 1e300 rounds to the double beside it, and the square of that
+    # step overflowed, so the fit was refused.
+    flat: str = write_parquet(tmp_path / "flat.parquet", pa.table({"price": [value] * rows}))
+    power: PowerTransformer = PowerTransformer(columns=["price"]).fit([flat])
+    assert (power.lambdas_, power.means_, power.scales_) == ({"price": 1.0}, {"price": value}, {"price": 1.0})
+    assert power.transform_dict({"price": value}) == {"price": 0.0}
+
+
 def test_power_transform_validates_its_arguments() -> None:
     not_a_flag: Any = 1
     with pytest.raises(ValueError, match="columns must name at least one column"):
