@@ -31,6 +31,7 @@
 #include <vector>
 
 #include "fastfeaturetransform/kernel.hpp"
+#include "fastfeaturetransform/kernels/cast_table.hpp"
 #include "fastfeaturetransform/kernels/util.hpp"
 
 namespace fastfeaturetransform {
@@ -561,7 +562,16 @@ inline void bind_columns(const Schema& schema, const std::string& stage, std::ve
     const std::string* type = schema.find(name);
     if (type == nullptr) throw Error(stage + ": column '" + name + "' not found in input");
     if (*type != "utf8") {
-      throw Error(stage + ": column '" + name + "' is " + *type + ", expected utf8 (cast it to utf8 first)");
+      // Cast writes an integer as a string but no float or bool, and it
+      // reads no date, time, duration, decimal or list.
+      const std::optional<Family> family = family_of_tag(*type);
+      std::string advice;
+      if (family == Family::Integer) {
+        advice = " (cast it to utf8 first)";
+      } else if (family) {
+        advice = " (cast it to an integer first, then to utf8)";
+      }
+      throw Error(stage + ": column '" + name + "' is " + *type + ", expected utf8" + advice);
     }
   }
 }
