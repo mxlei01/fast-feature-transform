@@ -4748,6 +4748,10 @@ TEST_CASE("MemmapSink refuses strings, nulls, and mismatched types, and a failed
                       ContainsSubstring("cast or encode strings"));
   REQUIRE_THROWS_WITH((fft::MemmapSink(dir.path.string(), fft::Schema{{{"t", "date32[day]"}}}, {1})),
                       ContainsSubstring("cannot be written to a memmap"));
+  REQUIRE_THROWS_WITH((fft::MemmapSink(dir.path.string(), fft::Schema{{{"w", "duration[ms]"}}}, {1})),
+                      ContainsSubstring("is duration[ms]; cast it to an integer before writing a memmap"));
+  REQUIRE_THROWS_WITH((fft::MemmapSink(dir.path.string(), fft::Schema{{{"w", "duration[ms][2]"}}}, {1})),
+                      ContainsSubstring("is duration[ms][2], which cannot be written to a memmap"));
   REQUIRE_THROWS_WITH((fft::MemmapSink(dir.path.string(), fft::Schema{{{"e", "f32[0]"}}}, {1})),
                       ContainsSubstring("cannot be written to a memmap"));
   REQUIRE(std::filesystem::is_empty(dir.path));

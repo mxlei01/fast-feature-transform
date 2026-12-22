@@ -56,7 +56,8 @@ inline CastTarget cast_target(const std::string& tag, const std::string& what) {
   return found->second;
 }
 
-// The family of a schema type tag that cast can read; nullopt otherwise.
+// The family of the type tag of a string, bool, integer or float column;
+// nullopt otherwise. Cast reads durations as well: see castable_family.
 inline std::optional<Family> family_of_tag(const std::string& tag) {
   static const std::unordered_map<std::string, Family> kFamilies{
       {"utf8", Family::Utf8},   {"bool", Family::Bool},   {"i8", Family::Integer},   {"i16", Family::Integer},
@@ -66,6 +67,14 @@ inline std::optional<Family> family_of_tag(const std::string& tag) {
   auto found = kFamilies.find(tag);
   if (found == kFamilies.end()) return std::nullopt;
   return found->second;
+}
+
+// The family cast reads a column as. A duration counts as an integer here,
+// its count of the column's unit, and nowhere else: a step that took one as a
+// number on its own would drop the unit without the caller asking for it.
+inline std::optional<Family> castable_family(const std::string& tag) {
+  if (is_duration(tag)) return Family::Integer;
+  return family_of_tag(tag);
 }
 
 inline const char* family_name(Family family) {
@@ -99,7 +108,7 @@ inline bool cast_allowed(Family from, Family to) {
 inline std::string cast_refusal(const std::string& where, Family from, const CastTarget& target) {
   std::string message = where + ": cannot cast " + family_name(from) + " to " + target.tag;
   if (from == Family::Floating && target.family == Family::Utf8) {
-    message += " (a float has no single spelling; cast to an integer first)";
+    message += " (a float has no single spelling; cast to an integer first, if its values are whole)";
   }
   return message;
 }
@@ -241,6 +250,11 @@ inline bool already_target(const arrow::Array& array, const CastTarget& target) 
 inline std::shared_ptr<arrow::Array> cast_array(const std::shared_ptr<arrow::Array>& array, const CastTarget& target,
                                                 const std::string& stage, const std::string& name) {
   const std::string where = stage + ": column '" + name + "'";
+  if (array->type_id() == arrow::Type::DURATION) {
+    const auto counts = array->View(arrow::int64());
+    if (!counts.ok()) throw Error(where + ": " + counts.status().ToString());
+    return cast_array(*counts, target, stage, name);
+  }
   const Family from = family_of_array(*array, where);
   if (!cast_allowed(from, target.family)) throw Error(cast_refusal(where, from, target));
   if (already_target(*array, target)) return array;

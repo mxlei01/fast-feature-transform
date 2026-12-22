@@ -359,7 +359,7 @@ class Cast final : public Kernel {
       const std::string where = stage + ": column '" + name + "'";
       const std::string* type = schema.find(name);
       if (type == nullptr) throw Error(where + " not found in input");
-      const std::optional<Family> from = family_of_tag(*type);
+      const std::optional<Family> from = castable_family(*type);
       if (!from.has_value()) throw Error(where + " is " + *type + ", which cast cannot read");
       if (!cast_allowed(*from, targets_[i].family)) throw Error(cast_refusal(where, *from, targets_[i]));
       for (auto& [column, tag] : schema.cols) {

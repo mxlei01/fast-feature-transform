@@ -92,7 +92,12 @@ const char* key_kind_name(KeyKind kind) { return kind == KeyKind::Utf8 ? "utf8" 
 KeyKind key_kind_of_tag(const std::string& tag, const std::string& where) {
   if (tag == "utf8") return KeyKind::Utf8;
   if (family_of_tag(tag) == Family::Integer) return KeyKind::Integer;
-  throw Error(where + " is " + tag + ", expected utf8 or an integer column");
+  std::string advice;
+  if (const std::optional<Family> family = castable_family(tag)) {
+    advice = family == Family::Floating ? " (cast it to an integer first, if its values are whole)"
+                                        : " (cast it to an integer first)";
+  }
+  throw Error(where + " is " + tag + ", expected utf8 or an integer column" + advice);
 }
 
 __extension__ typedef __int128 Int128;  // NOLINT(modernize-use-using): __extension__ needs the typedef form
@@ -626,7 +631,7 @@ class GroupAgg final : public Kernel {
     const std::string kind =
         family.has_value() ? std::string(family_name(*family)) + " column" : std::string("a column of that type");
     throw Error(where + " is " + tag + "; only count applies to " + kind +
-                (family ? " (cast it to a number first)" : ""));
+                (castable_family(tag) ? " (cast it to a number first)" : ""));
   }
 
   static std::string output_tag(const Column& column, Agg agg) {
@@ -724,7 +729,9 @@ class GroupAgg final : public Kernel {
   }
 
   std::string overflow(const Column& column) const {
-    return stage + ": column '" + column.name + "': the sum overflows a 64-bit integer (cast the column to f64 first)";
+    return stage + ": column '" + column.name +
+           "': the sum overflows a 64-bit integer (cast the column to f64 first, if no value is past 2^53 in "
+           "magnitude)";
   }
 
   std::string overflow_f64(const Column& column) const {

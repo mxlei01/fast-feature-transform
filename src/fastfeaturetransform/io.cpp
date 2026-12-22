@@ -2283,6 +2283,9 @@ MemmapSink::MemmapSink(const std::string& dir, const Schema& schema, const std::
       if (field.tag == "utf8" && !field.list) {
         throw Error(memmap_error(name) + " is utf8; cast or encode strings before writing a memmap");
       }
+      if (is_duration(tag)) {
+        throw Error(memmap_error(name) + " is " + tag + "; cast it to an integer before writing a memmap");
+      }
       // A list column arrives under its Arrow name when its footers show no
       // single width (see memmap_schema in engine.cpp).
       std::string reason;

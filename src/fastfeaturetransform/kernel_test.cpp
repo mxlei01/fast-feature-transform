@@ -798,7 +798,8 @@ TEST_CASE("cast names the stage and the key in front of every refusal of a recor
       {"f64", utf8_column({"two"}), std::string("two"), "'two' is not a number"},
       {"f64", utf8_column({"1e400"}), std::string("1e400"), "'1e400' is out of range for f64"},
       {"utf8", numeric_column<arrow::DoubleType>({2.0}), 2.0,
-       "cannot cast a float to utf8 (a float has no single spelling; cast to an integer first)"},
+       "cannot cast a float to utf8 (a float has no single spelling; cast to an integer first, if its values are "
+       "whole)"},
       {"f64", bool_column({true}), true, "cannot cast a bool to f64"},
   };
   for (const Refusal& refusal : refusals) {
