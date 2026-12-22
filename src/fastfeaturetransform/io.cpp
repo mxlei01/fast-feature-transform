@@ -59,12 +59,15 @@
 namespace fastfeaturetransform {
 namespace {
 
-std::shared_ptr<arrow::DataType> without_dictionaries(const std::shared_ptr<arrow::DataType>& type);
+std::shared_ptr<arrow::DataType> without_dictionaries(const std::shared_ptr<arrow::DataType>& type, bool tag = false);
 
-arrow::FieldVector fields_without_dictionaries(const arrow::DataType& type) {
+// For a `tag`, the elements of every list may be null: see type_tag.
+arrow::FieldVector fields_without_dictionaries(const arrow::DataType& type, bool tag) {
+  const bool list = type.id() != arrow::Type::STRUCT && type.id() != arrow::Type::MAP;
   arrow::FieldVector fields;
   for (const std::shared_ptr<arrow::Field>& field : type.fields()) {
-    fields.push_back(field->WithType(without_dictionaries(field->type())));
+    const std::shared_ptr<arrow::Field> plain = field->WithType(without_dictionaries(field->type(), tag));
+    fields.push_back(tag && list ? plain->WithNullable(true) : plain);
   }
   return fields;
 }
@@ -79,39 +82,43 @@ arrow::FieldVector fields_without_dictionaries(const arrow::DataType& type) {
 // tag used to be the Arrow type's own name, dictionary and all, and the
 // second file was refused as holding another type; once the dictionary was
 // left out, a list of large_string or string_view still was.
-std::shared_ptr<arrow::DataType> nested_without_dictionaries(const arrow::DataType& type) {
+std::shared_ptr<arrow::DataType> nested_without_dictionaries(const arrow::DataType& type, bool tag) {
   switch (type.id()) {
     case arrow::Type::LIST:
-      return arrow::list(fields_without_dictionaries(type).front());
+      return arrow::list(fields_without_dictionaries(type, tag).front());
     case arrow::Type::LARGE_LIST:
-      return arrow::large_list(fields_without_dictionaries(type).front());
+      return arrow::large_list(fields_without_dictionaries(type, tag).front());
     case arrow::Type::FIXED_SIZE_LIST:
-      return arrow::fixed_size_list(fields_without_dictionaries(type).front(),
+      return arrow::fixed_size_list(fields_without_dictionaries(type, tag).front(),
                                     static_cast<const arrow::FixedSizeListType&>(type).list_size());
     case arrow::Type::LIST_VIEW:
-      return arrow::list_view(fields_without_dictionaries(type).front());
+      return arrow::list_view(fields_without_dictionaries(type, tag).front());
     case arrow::Type::LARGE_LIST_VIEW:
-      return arrow::large_list_view(fields_without_dictionaries(type).front());
+      return arrow::large_list_view(fields_without_dictionaries(type, tag).front());
     case arrow::Type::STRUCT:
-      return arrow::struct_(fields_without_dictionaries(type));
+      return arrow::struct_(fields_without_dictionaries(type, tag));
     case arrow::Type::MAP:
-      return std::make_shared<arrow::MapType>(fields_without_dictionaries(type).front(),
+      return std::make_shared<arrow::MapType>(fields_without_dictionaries(type, tag).front(),
                                               static_cast<const arrow::MapType&>(type).keys_sorted());
     default:
       return nullptr;
   }
 }
 
-std::shared_ptr<arrow::DataType> without_dictionaries(const std::shared_ptr<arrow::DataType>& type) {
+std::shared_ptr<arrow::DataType> without_dictionaries(const std::shared_ptr<arrow::DataType>& type, bool tag) {
   if (type->id() == arrow::Type::DICTIONARY) {
-    return without_dictionaries(static_cast<const arrow::DictionaryType&>(*type).value_type());
+    return without_dictionaries(static_cast<const arrow::DictionaryType&>(*type).value_type(), tag);
   }
   if (type->id() == arrow::Type::LARGE_STRING || type->id() == arrow::Type::STRING_VIEW) return arrow::utf8();
   if (type->id() == arrow::Type::LARGE_BINARY || type->id() == arrow::Type::BINARY_VIEW) return arrow::binary();
-  std::shared_ptr<arrow::DataType> nested = nested_without_dictionaries(*type);
+  std::shared_ptr<arrow::DataType> nested = nested_without_dictionaries(*type, tag);
   return nested ? nested : type;
 }
 
+// REGRESSION: the tag leaves out whether the elements of a list may be null,
+// as it does for a vector's elements and a map's values, so files that differ
+// only in that are read together. Two files of vectors were, and their parts,
+// which hold lists, were then refused.
 std::string type_tag(const arrow::DataType& type) {
   switch (type.id()) {
     case arrow::Type::DICTIONARY:
@@ -160,7 +167,7 @@ std::string type_tag(const arrow::DataType& type) {
              std::to_string(list.list_size()) + "]";
     }
     default: {
-      const std::shared_ptr<arrow::DataType> nested = nested_without_dictionaries(type);
+      const std::shared_ptr<arrow::DataType> nested = nested_without_dictionaries(type, true);
       return nested ? nested->ToString() : type.ToString();
     }
   }
@@ -1046,9 +1053,9 @@ std::string plain_list_element(const arrow::DataType& type) {
 
 // What a nested type's tag cannot prove: how many fields each level has, and
 // what a struct calls them. A name can hold Arrow's own punctuation, so
-// struct<a: int64, b: int64> has one field or two. Whether a vector's elements
-// or a map's values may be null is not in the tag either. It is left out here
-// too, because files that differ in it are read alike.
+// struct<a: int64, b: int64> has one field or two. Whether a list's elements or
+// a map's values may be null is not in the tag either. It is left out here too,
+// because files that differ in it are read alike.
 void collect_fields(const arrow::DataType& type, std::vector<std::string>& out) {
   if (type.id() == arrow::Type::EXTENSION) {
     collect_fields(*static_cast<const arrow::ExtensionType&>(type).storage_type(), out);
