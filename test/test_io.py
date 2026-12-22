@@ -876,12 +876,23 @@ def test_string_view_columns_in_delta_pages_pass_through_with_the_values_pyarrow
     assert pq.read_table(tmp_path / "out").equals(table.cast(written))
 
 
-def test_nested_types_with_the_same_display_name_are_still_compared_by_field(tmp_path: Path) -> None:
+@pytest.mark.parametrize("extension", [False, True])
+def test_nested_types_with_the_same_display_name_are_still_compared_by_field(
+    tmp_path: Path, *, extension: bool
+) -> None:
     # REGRESSION: a single field whose name contains a type and a comma
     # printed like two fields. Reading the parts as one dataset then turned
-    # the second record's value into two nulls.
-    first = write_parquet(tmp_path / "first.parquet", pa.table({"x": [{"a": 1, "b": 2}]}))
-    other = write_parquet(tmp_path / "other.parquet", pa.table({"x": [{"a: int64, b": 3}]}))
+    # the second record's value into two nulls. An extension type has its
+    # fields in its storage.
+    def write(name: str, record: dict[str, int]) -> str:
+        values: pa.Array = pa.array([record])
+        if extension:
+            opaque: pa.DataType = pa.opaque(values.type, "type", "vendor")
+            values = pa.ListArray.from_arrays([0, 1], pa.ExtensionArray.from_storage(opaque, values))
+        return write_parquet(tmp_path / f"{name}.parquet", pa.table({"x": values}))
+
+    first: str = write("first", {"a": 1, "b": 2})
+    other: str = write("other", {"a: int64, b": 3})
     assert pq.read_schema(first) != pq.read_schema(other)
     for sources in ([first, other], [other] * 15 + [first]):
         with pytest.raises(EngineError, match="column 'x' has a different nested type"):

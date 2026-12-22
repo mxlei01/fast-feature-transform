@@ -1050,6 +1050,10 @@ std::string plain_list_element(const arrow::DataType& type) {
 // or a map's values may be null is not in the tag either. It is left out here
 // too, because files that differ in it are read alike.
 void collect_fields(const arrow::DataType& type, std::vector<std::string>& out) {
+  if (type.id() == arrow::Type::EXTENSION) {
+    collect_fields(*static_cast<const arrow::ExtensionType&>(type).storage_type(), out);
+    return;
+  }
   out.push_back(std::to_string(type.num_fields()));
   for (const auto& field : type.fields()) {
     if (type.id() == arrow::Type::STRUCT) out.push_back(field->name());
