@@ -19,9 +19,11 @@ fit on the deliberately unsorted "shuffled" dataset. A supervised case names
 its target column with a top-level "target" key: we take the target from the
 frame, the library takes it as a separate y. A case may carry a "tolerance",
 an absolute difference test_parity allows instead of demanding the exact
-value. Only the PolynomialEncoder cases and count/normalize-min-group-sum need
-one: patsy factorizes the polynomial basis with LAPACK and we do not; upstream
-sums a group's member ratios and we divide its count by the rows.
+value. Only the PolynomialEncoder cases, count/normalize-min-group-sum and
+james-stein/pooled-three-categories need one: patsy factorizes the polynomial
+basis with LAPACK and we do not; upstream sums a group's member ratios and we
+divide its count by the rows; and upstream subtracts the prior from a mean and
+adds it back where we keep the mean.
 
 A case may instead carry "raises": True, meaning the library refuses that
 transform. The fixture then records the message it raised rather than an
@@ -147,6 +149,12 @@ DATASETS: dict[str, dict[str, list[Any]]] = {
         "color": ["amber", "amber", "blue", "blue", "blue", "cyan", "delta", "delta"],
         "size": ["l", "m", "s", "l", "m", "s", "l", "m"],
         "y": [1, 0, 1, 1, 0, 1, 0, 0],
+    },
+    # Three categories, so the pooled James-Stein weight is 0.
+    "labelled-three": {
+        "color": ["amber", "amber", "amber", "blue", "blue", "cyan", "cyan"],
+        "size": ["l", "m", "s", "l", "m", "s", "l"],
+        "y": [1.0, 0.0, 3.0, 9.0, 4.0, 2.0, 5.0],
     },
     "labelled-unseen": {
         "color": ["amber", "zulu", "blue", None],
@@ -844,6 +852,14 @@ CASES: list[dict[str, Any]] = [
         "params": {"columns": ["color"], "target": "y", "model": "pooled"},
         "fit": "labelled",
         "target": "y",
+    },
+    {
+        "name": "james-stein/pooled-three-categories",
+        "encoder": "JamesSteinEncoder",
+        "params": {"columns": ["color"], "target": "y", "model": "pooled"},
+        "fit": "labelled-three",
+        "target": "y",
+        "tolerance": 1e-15,
     },
     {
         "name": "james-stein/beta",

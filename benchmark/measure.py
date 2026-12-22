@@ -92,7 +92,7 @@ def as_table(output: Any) -> pa.Table:
 
     Returns:
         The same values as an Arrow table, carrying no pandas or Arrow schema
-        metadata, because our sink writes none.
+        metadata, because our sink writes none without a duration.
 
     """
     if isinstance(output, np.ndarray):
@@ -146,10 +146,11 @@ def write_parts(table: pa.Table, directory: Path, layout: Sequence[Sequence[int]
 
     It writes the parts and row groups ``layout`` describes (see
     ``sink_layout``) with the settings ``PartWriter`` uses: Snappy
-    compression, Parquet format 2.6, no stored Arrow schema, dictionary
-    encoding off for floats and on for everything else, the sink's
-    dictionary page limit (see ``dictionary_page_limit``), and the sink's
-    write buffer of ``PART_BUFFER_BYTES`` in front of each file. The sink also
+    compression, Parquet format 2.6, no stored Arrow schema (the sink stores
+    one only for a table with a duration), dictionary encoding off for floats
+    and on for everything else, the sink's dictionary page limit (see
+    ``dictionary_page_limit``), and the sink's write buffer of
+    ``PART_BUFFER_BYTES`` in front of each file. The sink also
     deletes the directory's existing part files when a run starts and writes
     each part under a temporary name and renames it; this does neither, since
     both cost a few file operations per part, not per row.

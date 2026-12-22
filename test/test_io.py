@@ -709,8 +709,8 @@ def test_files_that_store_large_or_view_strings_differently_are_read_together(
     pipeline: Pipeline = Pipeline([("scale", StandardScaler(columns=["x"], with_mean=False, with_std=False))])
     parts: list[Path] = pipeline.fit(sources).transform_parquet(sources, output_dir=tmp_path / "out")
     assert len(parts) == len(sources)
-    # A part stores no Arrow schema, so pyarrow reads every string back as
-    # string and every list as a list.
+    # A part without a duration stores no Arrow schema, so pyarrow reads every
+    # string back as string and every list as a list.
     written: pa.Schema = pa.schema(
         [
             ("tags", pa.list_(pa.string())),
@@ -871,7 +871,7 @@ def test_string_view_columns_in_delta_pages_pass_through_with_the_values_pyarrow
     pipeline: Pipeline = Pipeline([("scale", StandardScaler(columns=["x"], with_mean=False, with_std=False))])
     parts: list[Path] = pipeline.fit([source]).transform_parquet([source], output_dir=tmp_path / "out")
     assert len(parts) == 2
-    # A part stores no Arrow schema, so pyarrow reads the strings back as string.
+    # A part without a duration stores no Arrow schema, so pyarrow reads the strings back as string.
     written: pa.Schema = pa.schema([*((name, pa.string()) for name in shares), ("x", pa.float64())])
     assert pq.read_table(tmp_path / "out").equals(table.cast(written))
 

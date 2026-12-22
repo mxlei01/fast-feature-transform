@@ -69,9 +69,10 @@ class RecordBatchSource {
 class ParquetSource final : public RecordBatchSource {
  public:
   // Parses every file's footer once up front: schema from the first file
-  // (every later file must match it column for column, by name, type tag and
-  // source_kind), one Task per (file, row group), and the shape of each list
-  // column of numbers or bools over every file.
+  // (every later file must match it column for column, by name, type tag,
+  // source_kind and the fields of a nested type), one Task per (file, row
+  // group), and the shape of each list column of numbers or bools over every
+  // file.
   explicit ParquetSource(const std::vector<std::string>& files, unsigned workers = 1);
 
   const Schema& schema() const override { return schema_; }

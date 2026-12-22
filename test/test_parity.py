@@ -93,10 +93,12 @@ def _same(ours: Any, theirs: Any, tolerance: float | None = None, relative: floa
             PolynomialEncoder, because patsy builds the polynomial basis with
             LAPACK's QR and we use Arnoldi iteration; one CountEncoder
             normalize case, whose grouped value upstream is the sum of its
-            members' ratios; and the scikit-learn cases that go through an
-            inverse normal CDF, Lloyd's algorithm, a lambda fitted by maximum
-            likelihood, or a B-spline basis of degree 2 or more, which scipy
-            evaluates with a fused multiply-add. The rest compare exactly.
+            members' ratios; one pooled JamesSteinEncoder case, where
+            upstream subtracts the prior from a mean and adds it back; and the
+            scikit-learn cases that go through an inverse normal CDF, Lloyd's
+            algorithm, a lambda fitted by maximum likelihood, or a B-spline
+            basis of degree 2 or more, which scipy evaluates with a fused
+            multiply-add. The rest compare exactly.
         relative: Slack relative to the library's value, for the cases whose
             values are too large for an absolute one: a Box-Cox lambda capped
             as scipy caps it, which transforms values to 1e304 and more. An
