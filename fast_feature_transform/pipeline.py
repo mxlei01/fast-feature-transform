@@ -12,7 +12,7 @@ import copy
 import json
 import operator
 import threading
-from collections.abc import Callable, Iterable
+from collections.abc import Iterable
 from functools import partial
 from pathlib import Path
 from typing import Any, Self, SupportsIndex, overload
@@ -59,6 +59,7 @@ from fast_feature_transform.transformers import (
     _check_threads,
     _directory_path,
     _fit_engine,
+    _holding,
     _is_older_fit,
     _output_directory,
     _ParquetPaths,
@@ -98,32 +99,6 @@ class _Fit:
     def __init__(self) -> None:
         """Start the fit."""
         self.running: bool = True
-
-
-def _holding[T](lock: threading.RLock, call: Callable[[], T]) -> T:
-    """Make a call while holding a lock.
-
-    Args:
-        lock: The lock to hold.
-        call: The function to call.
-
-    Returns:
-        What the call returns.
-
-    """
-    # REGRESSION: the lock is taken inside the try. A KeyboardInterrupt that
-    # landed right after "with lock" had taken it, and before the block began,
-    # left the lock held for good, and the next fit waited for it forever. An
-    # interrupt that lands before the lock is taken makes release raise,
-    # because this thread does not hold it.
-    try:
-        lock.acquire()
-        return call()
-    finally:
-        try:
-            lock.release()
-        except RuntimeError:
-            pass
 
 
 _SHELLS: dict[str, type[Transformer]] = {
@@ -893,8 +868,11 @@ class Pipeline:
             The binding this pipeline has now.
 
         """
-        if _is_older_fit(handle, self._binding[0]):  # as in Transformer._bind
-            return self._binding
+        # As in Transformer._bind. A pipeline bound by a fit of a larger one has a prefix.
+        current, own_prefix, manifest = self._binding
+        fitted: bool = current is not None or manifest is not None
+        if _is_older_fit(handle, current, own=fitted and prefix != "" and own_prefix == ""):
+            return self._ensure_bound()
         steps: list[Step] = self._steps if reading is None else reading[id(self)][1]
         # REGRESSION: each occurrence has its own binding, even when
         # restoring a pickle that holds one object under two names. The
