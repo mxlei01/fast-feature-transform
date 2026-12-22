@@ -3,13 +3,18 @@
 ## 0.0.6
 
 Pipelines and pickles saved by 0.0.1 to 0.0.5 load in this version and answer as they do in 0.0.5, and 0.0.5 loads those
-saved by this version. The version that runs a transform decides the `RobustScaler` case below, and 0.0.5 raises
-`EngineError` when a `Cast` fitted by this version meets a duration in a file.
+saved by this version. The version that runs a transform decides which files it reads and the `RobustScaler` case below.
+0.0.5 raises `EngineError` when a `Cast` fitted by this version meets a duration in a file.
 
 Fixed:
 
-- Files whose vectors or maps differ only in whether an element or a value may be null can be read together again.
-  0.0.5 raised `EngineError` for them.
+- Files whose vectors, lists or maps differ only in whether an element or a value may be null can be read together.
+  0.0.5 raised `EngineError` for all three. Every earlier version raised it for lists, and so for the parts of a run on
+  two such files of vectors, because parts hold vectors as lists.
+- A string or bytes field that may not be null, in a struct that may, is written right. 0.0.3 to 0.0.5 refused a file
+  with "has a dictionary index outside its dictionary" if the struct was null through a whole batch of rows. In the
+  parts of every version the statistics counted no null for such a field, so a reader that looked for the rows without
+  it skipped them.
 - `Cast` reads a duration as the integer that Parquet stores for it, the count of its unit. Parts keep a duration as
   one since 0.0.5, and no step could turn it into a number. `Cast({"wait": "i64"})` gives a second pipeline the
   integers that a part written by 0.0.4 held. The fit does not keep the unit, so a file in another unit gives other
@@ -33,10 +38,12 @@ Fixed:
   dictionaries.
 - Files whose columns are Arrow opaque types over different structs raise `EngineError`, as other nested columns do
   since 0.0.5. Their parts read together in PyArrow gave nulls for the second file.
-- Once every call has returned, a step has its newest fit. The first use of an unpickled pipeline used to put the fit it
-  was pickled with back on a nested pipeline or step that had been fitted since, and three overlapping fits of a
-  pipeline that lists one step twice could leave the second one on an older fit.
-- A `KeyboardInterrupt` during a fit or the first use of a loaded pipeline no longer leaves the pipeline locked. The
+- Once every call has returned, a step has its newest fit. The first use of an unpickled or deep-copied pipeline used to
+  put its fit on every step and nested pipeline, also on one that had been fitted on its own before the pickle was made,
+  or again since then. Three overlapping fits of a pipeline that lists one step twice could leave the second one on an
+  older fit. If two pipelines that share a step are pickled together, the pickle does not say which was fitted last, and
+  the step takes the fit of each at its first use.
+- A `KeyboardInterrupt` during a fit or the first use of an unpickled pipeline no longer leaves the pipeline locked. The
   next fit could wait forever.
 
 Changed:
@@ -44,9 +51,9 @@ Changed:
 - `transform_memmap` and `parquet_to_memmap` refuse a leftover `data.mmap.tmp` or `index.json.tmp` before they write a
   row, and the message says to remove the file if no run is using it. 0.0.5 found a leftover `index.json.tmp` only after
   it had written every row.
-- A message suggests a cast only for a column type that `Cast` reads, and says which values it takes. Dates, times,
-  decimals and lists used to get the advice too. For a bool or a float column, a categorical encoder names both casts
-  that lead to utf8. A `GroupAgg` key and a memmap get the advice too.
+- A message suggests a cast only for a column type that `Cast` reads. Dates, times, decimals and lists used to get the
+  advice too. For a bool or a float column, a categorical encoder names both casts that lead to utf8, and says that the
+  values of a float column must be whole. A `GroupAgg` key and a memmap get the advice too.
 - The error for nested columns that differ between files says that their types print alike.
 
 Costs more:
@@ -57,6 +64,10 @@ Costs more:
 - Spilled values that have left the page cache are read more slowly where they belong to a few large columns or groups,
   because their pieces alternate in the file. On an external drive of the same Mac a test program read them at 310 to
   322 MB/s, and at 770 to 867 MB/s from separate files.
+- A string that may not be null, in a struct that may, is read as text and no longer as an index into a dictionary. On
+  ten threads, 400,000 rows of 50 different strings of 2,040 characters took 1,547 MB of memory and 0.08 s, where 0.0.5
+  took 51 MB and 0.01 s. Distinct strings cost less than before. 2,000,000 of 20 characters took 122 MB and 0.09 s,
+  where 0.0.5 took 879 MB and 0.42 s.
 
 ## 0.0.5
 
@@ -116,9 +127,9 @@ Changed:
   that need numbers refuse the column, where they took the integers of a part written by 0.0.4, and a step given no
   columns leaves it out. Parts written by 0.0.4 and by this version cannot be read together if they hold one. To keep
   the integers, cast the column to int64 in PyArrow before the transform.
-- In a part that holds a duration, the other columns keep the types of the source too. A large list or a fixed-size
-  list used to read back as a list. PyArrow 25 and older cannot read such a part if a fixed-size list in it is null in
-  some row.
+- In a part that holds a duration, lists and vectors keep the type of the source too. A large list or a fixed-size list
+  used to read back as a list. Strings and timestamps are written as in any other part. PyArrow 25 and older cannot read
+  such a part if a fixed-size list in it is null in some row.
 - `transform_memmap` and `parquet_to_memmap` raise `EngineError` when opening `data.mmap.tmp` or `index.json.tmp`
   if the name is already in use. If a temporary was another name for a published file, a failed write could erase
   that file's contents. If a run was interrupted, check that no writer is using its temporary files before removing
