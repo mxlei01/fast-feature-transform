@@ -5,6 +5,7 @@ import itertools
 import json
 import os
 import resource
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any
 
@@ -238,6 +239,50 @@ def test_transform_parquet_refuses_a_directory_named_like_a_published_part(tmp_p
         select.transform_parquet([source], output_dir=out)
     # REGRESSION: the old parts listed before the directory were deleted first.
     assert all(pq.read_table(path)["x"].to_pylist() == [77, 88] for path in old)
+
+
+def test_a_run_that_cannot_delete_an_old_part_keeps_them_all(tmp_path: Path) -> None:
+    source: str = write_parquet(tmp_path / "new.parquet", pa.table({"x": [1, 2]}))
+    select: Select = Select(["x"]).fit([source])
+    out: Path = tmp_path / "out"
+    out.mkdir()
+    old: list[Path] = [out / f"part-0000{number}.parquet" for number in (0, 2)]
+    for path in old:
+        pq.write_table(pa.table({"x": [77, 88]}), path)
+    out.chmod(0o500)
+    try:
+        if os.access(out, os.W_OK):
+            pytest.skip("root may delete files here")
+        with pytest.raises(EngineError, match=r"/part-0000[02]\.parquet: cannot remove old part: [^/]+$"):
+            select.transform_parquet([source], output_dir=out)
+    finally:
+        out.chmod(0o700)
+    assert sorted(out.iterdir()) == old
+    assert all(pq.read_table(path)["x"].to_pylist() == [77, 88] for path in old)
+
+
+def test_an_old_part_that_something_else_removes_meanwhile_counts_as_deleted(tmp_path: Path) -> None:
+    # A thread deletes the old parts from the last to the first while the run
+    # deletes them, so the two meet at one of them in most rounds.
+    source: str = write_parquet(tmp_path / "new.parquet", pa.table({"x": [1, 2]}))
+    select: Select = Select(["x"]).fit([source])
+    out: Path = tmp_path / "out"
+    out.mkdir()
+    old: list[Path] = [out / f"part-{number}.parquet" for number in range(10_000, 10_200)]
+
+    def remove() -> None:
+        for path in reversed(old):
+            path.unlink(missing_ok=True)
+
+    with ThreadPoolExecutor(1) as pool:
+        for _ in range(10):
+            for path in old:
+                path.touch()
+            other = pool.submit(remove)
+            select.transform_parquet([source], output_dir=out)
+            other.result()
+            assert os.listdir(out) == ["part-00000.parquet"]
+    assert pq.read_table(out)["x"].to_pylist() == [1, 2]
 
 
 def test_part_numbers_have_the_width_of_the_last_one_at_100000_and_100001_parts(tmp_path: Path) -> None:

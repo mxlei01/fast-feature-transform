@@ -565,6 +565,16 @@ def test_power_transform_fits_a_huge_constant_column_of_any_length(tmp_path: Pat
     assert power.transform_dict({"price": value}) == {"price": 0.0}
 
 
+def test_power_transform_does_not_take_a_column_with_equal_ends_as_constant(tmp_path: Path) -> None:
+    values: list[float] = [3.0, 1.0, 4.0, 1.0, 5.0, 9.0, 2.0, 6.0, 3.0]
+    source: str = write_parquet(tmp_path / "ends.parquet", pa.table({"price": values}))
+    power: PowerTransformer = PowerTransformer(columns=["price"]).fit([source])
+    # What scikit-learn 1.9.0 fits.
+    assert power.lambdas_ == {"price": pytest.approx(0.0098769, rel=1e-4)}
+    assert power.means_ == {"price": pytest.approx(1.4456673, rel=1e-6)}
+    assert power.scales_ == {"price": pytest.approx(0.5226686, rel=1e-6)}
+
+
 def test_power_transform_centers_a_nearly_constant_column_on_its_mean(tmp_path: Path) -> None:
     # The constant check catches these five values too, but only a column of
     # equal ones may take the first as its mean.

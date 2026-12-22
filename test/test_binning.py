@@ -103,9 +103,21 @@ def test_robust_scaler_keeps_a_result_that_fits_when_a_step_towards_it_overflows
     rows: list[dict[str, Any]] = read_rows(scaler.transform_parquet([far], output_dir=tmp_path / "out"))
     assert [row["x"] for row in rows] == [pytest.approx(-4.0), 0.0, 0.0, 0.0]
     assert scaler.transform_dict({"x": -1.2e308}) == rows[0]
+    # From a center of 2**970 on, the difference to f64's largest value overflows.
+    unit: float = 2.0**970
+    limit: list[float] = [-sys.float_info.max, unit / 2, unit, 1.5 * unit, 2 * unit]
+    wide: str = write_parquet(tmp_path / "wide.parquet", pa.table({"x": limit}))
+    scaler = RobustScaler(columns=["x"]).fit([wide])
+    assert (scaler.center_, scaler.scale_) == ({"x": unit}, {"x": unit})
+    rows = read_rows(scaler.transform_parquet([wide], output_dir=tmp_path / "wide-out"))
+    assert [row["x"] for row in rows] == [-(2.0**54), -0.5, 0.0, 0.5, 1.0]
+    assert [scaler.transform_dict({"x": value}) for value in limit] == rows
     # REGRESSION: the sum of the two middle values overflows too, which refused a column whose median fits.
     even: str = write_parquet(tmp_path / "even.parquet", pa.table({"x": [1e308, 1.2e308]}))
     assert RobustScaler(columns=["x"]).fit([even]).center_ == {"x": pytest.approx(1.1e308)}
+    # A sum that fits is halved as a whole: half of the smallest value is 0.
+    tiny: str = write_parquet(tmp_path / "tiny.parquet", pa.table({"x": [5e-324, 5e-324]}))
+    assert RobustScaler(columns=["x"]).fit([tiny]).center_ == {"x": 5e-324}
 
 
 def test_robust_scaler_unit_variance_reads_a_tiny_q_min_as_scikit_learn_does(tmp_path: Path) -> None:
