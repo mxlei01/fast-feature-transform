@@ -14,14 +14,14 @@ Fixed:
   two such files of vectors, because parts hold vectors as lists. List views of strings in dictionary pages and in
   delta pages can be read together too, as lists can.
 - A struct that may be null can hold a string or bytes field that may not be, and be null through a whole row group.
-  0.0.3 to 0.0.5 refused such a file with "has a dictionary index outside its dictionary", and one without dictionary
-  pages as soon as the struct was null through the first batch of a row group.
+  0.0.3 to 0.0.5 refused such a file with "has a dictionary index outside its dictionary", and one with plain pages only
+  as soon as the struct was null through the first batch of a row group.
 - The statistics in a part no longer hide the rows in which such a struct is null. In every earlier version they counted
-  no null for the string, so a reader that looked for the rows without it skipped them. A part leaves these statistics
-  out now. One that an earlier version wrote keeps them until this version writes it again.
-- `transform_parquet` passes a `string_view` or `binary_view` from delta pages through in a struct that may be null. It
-  refused more than 1,024 rows in a row group, and a list of such structs always. A UUID or a tensor in a struct or list
-  passes through a file without rows and an empty row group, which were refused too.
+  no null for a string from dictionary or plain pages, so a reader that looked for the rows without it skipped them. A
+  part leaves these statistics out now. One that an earlier version wrote keeps them until this version writes it again.
+- `transform_parquet` passes a `string_view` or `binary_view` from delta pages through in a struct. It refused a row
+  group of more than 1,024 rows, and one of ten rows if it held a list of structs that may be null. A UUID or a tensor
+  in a struct or list passes through a file without rows and an empty row group, which were refused too.
 - `Cast` reads a duration as the integer that Parquet stores for it, the count of its unit. Parts keep a duration as
   one since 0.0.5, and no step could turn it into a number. `Cast({"wait": "i64"})` gives a second pipeline the
   integers that a part written by 0.0.4 held. The fit does not keep the unit, so a file in another unit gives other
@@ -68,6 +68,9 @@ Changed:
 
 Costs more:
 
+- A part has no statistics for a string or bytes field in a struct if the field may not be null, also where no struct is
+  null, unless it comes from delta pages. A reader that filters on the field can no longer skip row groups. A field that
+  may be null keeps its statistics.
 - With hundreds of groups of tens of thousands of values each, the temporary file of a fit takes about twice the space
   of the old files. A median over 20,000,000 rows and 500 keys took 271 to 280 MB on ten threads, where 0.0.5 took 138
   to 150. A limit on file size (`ulimit -f`) now applies to all the spilled values of a fit together.
