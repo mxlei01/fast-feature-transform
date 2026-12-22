@@ -565,6 +565,15 @@ def test_power_transform_fits_a_huge_constant_column_of_any_length(tmp_path: Pat
     assert power.transform_dict({"price": value}) == {"price": 0.0}
 
 
+def test_power_transform_centers_a_nearly_constant_column_on_its_mean(tmp_path: Path) -> None:
+    # The constant check catches these five values too, but only a column of
+    # equal ones may take the first as its mean.
+    near: list[float] = [1e9 + 4.0 * i * 2.0**-23 for i in range(5)]
+    source: str = write_parquet(tmp_path / "near.parquet", pa.table({"price": near}))
+    power: PowerTransformer = PowerTransformer(columns=["price"]).fit([source])
+    assert (power.lambdas_, power.means_, power.scales_) == ({"price": 1.0}, {"price": near[2]}, {"price": 1.0})
+
+
 def test_power_transform_validates_its_arguments() -> None:
     not_a_flag: Any = 1
     with pytest.raises(ValueError, match="columns must name at least one column"):

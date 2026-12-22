@@ -124,6 +124,26 @@ def test_group_agg_rounds_integer_medians_after_the_midpoint(tmp_path: Path) -> 
     assert loaded.fit([path], threads=1).transform_dict({"k": "a"}) == expected
 
 
+def test_group_agg_keeps_the_medians_of_two_columns_of_one_type_apart(tmp_path: Path) -> None:
+    # Integer and float values are kept in separate buffers, each with one
+    # per key and column, so it takes two columns of a type to mix them up.
+    columns: dict[str, list[Any]] = {
+        "i": [1, 10, 2, 20, 3, 30],
+        "j": [100, 7, 200, 8, 300, 9],
+        "x": [0.5, 1.5, 2.5, 3.5, 4.5, 5.5],
+        "y": [9.0, 8.0, 7.0, 6.0, 5.0, 4.0],
+    }
+    path: str = write_parquet(tmp_path / "t.parquet", pa.table({"k": ["a", "b"] * 3, **columns}), row_group_size=2)
+    for threads in (1, 3):
+        step: GroupAgg = GroupAgg(key="k", aggs={name: ["median"] for name in columns}).fit([path], threads=threads)
+        assert step.values_ == {
+            "i_median": [2.0, 20.0],
+            "j_median": [200.0, 8.0],
+            "x_median": [2.5, 3.5],
+            "y_median": [7.0, 6.0],
+        }
+
+
 def test_group_agg_integer_keys_and_key_type_checks(tmp_path: Path) -> None:
     table: pa.Table = pa.table({"uid": pa.array([7, 12, 7], pa.int32()), "n": pa.array([1.0, 2.0, 5.0], pa.float64())})
     path: str = write_parquet(tmp_path / "ints.parquet", table)
