@@ -155,8 +155,9 @@ def parquet_to_memmap(X: _ParquetPaths[_PathT], *, output_dir: _StrPath | None =
             directory is created when omitted and removed with its files if
             the call raises. A previous memmap there is replaced only after
             every row is written, so a run that fails before then leaves it
-            untouched. The writer refuses to open ``data.mmap.tmp`` or
-            ``index.json.tmp`` if the name is already in use.
+            untouched. The call raises if ``data.mmap.tmp`` or
+            ``index.json.tmp`` is there already: another run is writing it, or
+            a killed one left it. Remove it if no run is using it.
         threads: Worker threads; 0 uses all cores.
 
     Returns:
@@ -452,9 +453,10 @@ class Pipeline:
 
         Args:
             X: Input Parquet files, in their desired row order.
-            output_dir: Directory for ``data.mmap`` and ``index.json``.
-                The writer refuses to open ``data.mmap.tmp`` or
-                ``index.json.tmp`` if the name is already in use.
+            output_dir: Directory for ``data.mmap`` and ``index.json``. The
+                call raises if ``data.mmap.tmp`` or ``index.json.tmp`` is
+                there already: another run is writing it, or a killed one left
+                it. Remove it if no run is using it.
 
         Returns:
             The path of ``index.json``. The memmap has the layout that

@@ -4791,18 +4791,36 @@ TEST_CASE("MemmapSink removes unpublished output on ordinary scope exit and exce
 
 TEST_CASE("MemmapSink rolls back a constructor failure after opening its temporary") {
   TempDir dir;
-  const auto temp = fft::MemmapSink::temp_path(dir.path.string());
-  const auto index_temp = fft::MemmapSink::index_path(dir.path.string()) + ".tmp";
-  std::ofstream(index_temp) << "unowned index temporary";
   // An exclusive open can only create a regular file. Refuse its
   // preallocation after that open, when the sink owns the temporary.
   const auto message = error_under_file_size_limit(
       16, [&] { fft::MemmapSink sink(dir.path.string(), fft::Schema{{{"a", "i32"}}}, {5}); });
   REQUIRE_THAT(message, ContainsSubstring("cannot preallocate"));
-  REQUIRE_FALSE(std::filesystem::exists(temp));
-  REQUIRE(file_contents(index_temp) == "unowned index temporary");
-  REQUIRE_FALSE(std::filesystem::exists(fft::MemmapSink::data_path(dir.path.string())));
-  REQUIRE_FALSE(std::filesystem::exists(fft::MemmapSink::index_path(dir.path.string())));
+  REQUIRE(std::filesystem::is_empty(dir.path));
+}
+
+// A killed run leaves its temporaries behind. Another process may still be
+// writing them, so the next run removes neither.
+TEST_CASE("MemmapSink refuses a temporary that is in use before it writes a row, and says what to do") {
+  const std::string advice =
+      ": cannot create, because another run is writing it or a killed one left it (remove it if no run is using it): ";
+  const fft::Schema schema{{{"a", "i32"}}};
+  for (const std::string name : {"data.mmap.tmp", "index.json.tmp"}) {
+    CAPTURE(name);
+    TempDir dir;
+    const std::string leftover = dir.path.string() + "/" + name;
+    std::ofstream(leftover) << "leftover";
+    // REGRESSION: a leftover index temporary was found only by finish(),
+    // which then threw away every row the run had written.
+    REQUIRE_THROWS_WITH((fft::MemmapSink(dir.path.string(), schema, {1})),
+                        Equals(leftover + advice + std::strerror(EEXIST)));
+    REQUIRE(file_contents(leftover) == "leftover");
+    REQUIRE(std::distance(std::filesystem::directory_iterator(dir.path), {}) == 1);
+    std::filesystem::remove(leftover);
+    fft::MemmapSink sink(dir.path.string(), schema, {1});
+    sink.write(0, make_batch({"a"}, {numeric_column<arrow::Int32Type>({7})}));
+    REQUIRE_NOTHROW(sink.finish());
+  }
 }
 
 // An I/O error names the path and ends with the system's text for the
@@ -4815,7 +4833,7 @@ TEST_CASE("MemmapSink errors end with the system's text for the error") {
     const auto temp = fft::MemmapSink::temp_path(dir.path.string());
     REQUIRE(::mkfifo(temp.c_str(), 0600) == 0);
     REQUIRE_THROWS_WITH((fft::MemmapSink(dir.path.string(), fft::Schema{{{"a", "i32"}}}, {1})),
-                        Equals(temp + ": cannot create: " + std::strerror(EEXIST)));
+                        StartsWith(temp + ": cannot create, ") && EndsWith(std::string(": ") + std::strerror(EEXIST)));
     REQUIRE(std::filesystem::is_fifo(temp));
   }
   TempDir dir;
@@ -4880,10 +4898,10 @@ TEST_CASE("MemmapSink abandonment is final and removes only acquired temporaries
   TempDir dir;
   const auto temp = fft::MemmapSink::temp_path(dir.path.string());
   const auto index_temp = fft::MemmapSink::index_path(dir.path.string()) + ".tmp";
-  std::ofstream(index_temp) << "unowned index temporary";
   const auto batch = make_batch({"a"}, {numeric_column<arrow::Int32Type>({7})});
   {
     fft::MemmapSink sink(dir.path.string(), fft::Schema{{{"a", "i32"}}}, {1});
+    std::ofstream(index_temp) << "unowned index temporary";
     sink.abandon();
     sink.abandon();
     REQUIRE_FALSE(std::filesystem::exists(temp));
@@ -4920,10 +4938,10 @@ TEST_CASE("MemmapSink publication failures clean owned temporaries and preserve 
     const auto data = fft::MemmapSink::data_path(dir.path.string());
     const auto index = fft::MemmapSink::index_path(dir.path.string());
     const auto obstruction = dir.path / blocked;
-    std::filesystem::create_directory(obstruction);
-    std::ofstream(obstruction / "marker") << "unowned";
     fft::MemmapSink sink(dir.path.string(), fft::Schema{{{"a", "i32"}}}, {1});
     sink.write(0, make_batch({"a"}, {numeric_column<arrow::Int32Type>({7})}));
+    std::filesystem::create_directory(obstruction);
+    std::ofstream(obstruction / "marker") << "unowned";
     REQUIRE_THROWS_AS(sink.finish(), fft::Error);
     REQUIRE_FALSE(std::filesystem::exists(fft::MemmapSink::temp_path(dir.path.string())));
     REQUIRE(file_contents(obstruction / "marker") == "unowned");
