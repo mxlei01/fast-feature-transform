@@ -88,6 +88,10 @@ std::shared_ptr<arrow::DataType> nested_without_dictionaries(const arrow::DataTy
     case arrow::Type::FIXED_SIZE_LIST:
       return arrow::fixed_size_list(fields_without_dictionaries(type).front(),
                                     static_cast<const arrow::FixedSizeListType&>(type).list_size());
+    case arrow::Type::LIST_VIEW:
+      return arrow::list_view(fields_without_dictionaries(type).front());
+    case arrow::Type::LARGE_LIST_VIEW:
+      return arrow::large_list_view(fields_without_dictionaries(type).front());
     case arrow::Type::STRUCT:
       return arrow::struct_(fields_without_dictionaries(type));
     case arrow::Type::MAP:
@@ -1046,6 +1050,10 @@ std::string plain_list_element(const arrow::DataType& type) {
 // or a map's values may be null is not in the tag either. It is left out here
 // too, because files that differ in it are read alike.
 void collect_fields(const arrow::DataType& type, std::vector<std::string>& out) {
+  if (type.id() == arrow::Type::EXTENSION) {
+    collect_fields(*static_cast<const arrow::ExtensionType&>(type).storage_type(), out);
+    return;
+  }
   out.push_back(std::to_string(type.num_fields()));
   for (const auto& field : type.fields()) {
     if (type.id() == arrow::Type::STRUCT) out.push_back(field->name());
@@ -1772,10 +1780,14 @@ bool suits_low_dictionary_limit(const arrow::DataType& type) {
 }
 
 // Parquet stores durations as unannotated integers. Only a stored Arrow
-// schema gives readers their units, including durations inside a list or struct.
+// schema gives readers their units, including durations inside a list, a struct
+// or an extension type such as a tensor.
 bool holds_duration(const std::shared_ptr<arrow::Field>& field) {
   const auto& type = *field->type();
   if (type.id() == arrow::Type::DURATION) return true;
+  if (type.id() == arrow::Type::EXTENSION) {
+    return holds_duration(field->WithType(static_cast<const arrow::ExtensionType&>(type).storage_type()));
+  }
   const auto& children = type.fields();
   return std::any_of(children.begin(), children.end(), holds_duration);
 }
