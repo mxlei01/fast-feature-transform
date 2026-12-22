@@ -2854,7 +2854,7 @@ def test_a_fit_binds_a_nested_pipeline_after_a_first_use_of_it_that_is_still_loa
     nested: Pipeline = pickle.loads(pickle.dumps(fitted))
     root: Pipeline = Pipeline([("nested", nested)])
     waited: threading.Event = threading.Event()
-    bind: Callable[..., Any] = Pipeline._bind_stages
+    bind: Callable[..., None] = Transformer._bind
     with _HeldFit(monkeypatch, root, second) as fit:
         fit.start()  # it has read the steps of the nested pipeline
         vars(nested)["_bind_lock"] = _WatchedLock(waited)
@@ -2863,17 +2863,110 @@ def test_a_fit_binds_a_nested_pipeline_after_a_first_use_of_it_that_is_still_loa
             fit.finish()
             waited.set()
 
-        def bind_the_loaded_fit(pipeline: Pipeline, *args: Any, **kwargs: Any) -> Any:
-            monkeypatch.setattr(Pipeline, "_bind_stages", bind)
+        def bind_the_loaded_fit(step: Transformer, *args: Any, **kwargs: Any) -> None:
+            monkeypatch.setattr(Transformer, "_bind", bind)
             threading.Thread(target=end_the_fit, daemon=True).start()
             assert waited.wait(_WAIT)  # the fit waits for the lock, or has ended
-            return bind(pipeline, *args, **kwargs)
+            bind(step, *args, **kwargs)
 
-        monkeypatch.setattr(Pipeline, "_bind_stages", bind_the_loaded_fit)
+        monkeypatch.setattr(Transformer, "_bind", bind_the_loaded_fit)
         nested._ensure_bound()
     encoder = nested["u"]
     assert isinstance(encoder, LabelEncoder)
     assert encoder.label_maps_ == {"u": {"b": 1, "c": 2}}
+    with pytest.raises(RuntimeError, match="is a step of a larger pipeline"):
+        nested.transform_dict({"u": "b"})
+
+
+@pytest.mark.parametrize("at", [1, 2])
+def test_a_first_use_that_is_binding_a_step_does_not_replace_a_fit_of_it_that_ends_meanwhile(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, at: int
+) -> None:
+    # REGRESSION: the first use of an unpickled pipeline read the fit of a step
+    # to compare it with its own, and then stored its own. A fit of the step on
+    # another thread could end in between, and the older one replaced it.
+    first, second = _two_files(tmp_path)
+    encoder: _RefittedLabelEncoder = _RefittedLabelEncoder(columns=["u"])
+    one, two = (Pipeline([("u", encoder)]).fit([first], threads=1) for _ in range(2))
+    one, two, encoder = pickle.loads(pickle.dumps((one, two, encoder)))
+    assert one.transform_dict({"u": "b"}) == {"u": 2}  # the step has a fit to compare with
+    monkeypatch.setattr(_RefitsAtARead, "at", at)
+    monkeypatch.setattr(_RefitsAtARead, "refit", lambda: encoder.fit([second], threads=1))
+    assert two.transform_dict({"u": "b"}) == {"u": 2}
+    assert encoder.label_maps_ == {"u": {"b": 1, "c": 2}}
+    assert encoder.transform_dict({"u": "b"}) == {"u": 1}
+
+
+@pytest.mark.parametrize("at", [1, 2])
+@pytest.mark.parametrize("read", ["label_maps_", "vocab_size"])
+def test_a_step_of_an_unpickled_pipeline_stays_fitted_while_a_newer_fit_of_it_ends(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, read: str, at: int
+) -> None:
+    # The fit of an unpickled pipeline and a newer one have an attribute each.
+    # A fit that ends while another thread reads them sets one and clears the
+    # other, and the reader finds the old fit or the new one, never neither.
+    first, second = _two_files(tmp_path)
+    fitted: Pipeline = Pipeline([("u", _RefittedLabelEncoder(columns=["u"]))]).fit([first], threads=1)
+    encoder = pickle.loads(pickle.dumps(fitted))["u"]
+    monkeypatch.setattr(_RefitsAtARead, "at", at)
+    monkeypatch.setattr(_RefitsAtARead, "refit", lambda: encoder.fit([second], threads=1))
+    if read == "vocab_size":
+        assert encoder.vocab_size("u") == 3  # in both fits
+    else:
+        assert encoder.label_maps_ in ({"u": {"a": 1, "b": 2}}, {"u": {"b": 1, "c": 2}})
+    assert encoder.label_maps_ == {"u": {"b": 1, "c": 2}}
+    assert encoder._unpickled_binding is None  # so the old fit is freed
+
+
+@pytest.mark.parametrize("nested", [False, True])
+@pytest.mark.parametrize("how", ["deepcopy", "pickle"])
+def test_a_step_keeps_the_fit_of_its_own_that_it_is_pickled_with(tmp_path: Path, how: str, nested: bool) -> None:
+    # REGRESSION: a step that is fitted on its own after its pipeline has the
+    # newer fit, and a pickle or a deep copy of both holds the two fits. The
+    # first use of the restored pipeline put its older fit on the step, which
+    # then raised that it was a step of a larger pipeline.
+    first, second = _two_files(tmp_path)
+    encoder: LabelEncoder = LabelEncoder(columns=["u"])
+    step: LabelEncoder | Pipeline = Pipeline([("u", encoder)]) if nested else encoder
+    root: Pipeline = Pipeline([("step", step)]).fit([first], threads=1)
+    step.fit([second], threads=1)
+    tree: tuple[Pipeline, LabelEncoder | Pipeline, LabelEncoder] = (root, step, encoder)
+    root, step, encoder = copy.deepcopy(tree) if how == "deepcopy" else pickle.loads(pickle.dumps(tree))
+    for _ in range(2):  # the first use, and a later one
+        assert root.transform_dict({"u": "b"}) == {"u": 2}
+        assert encoder.label_maps_ == {"u": {"b": 1, "c": 2}}
+        assert step.transform_dict({"u": "b"}) == {"u": 1}
+
+
+@pytest.mark.parametrize("nested_first", [False, True])
+@pytest.mark.parametrize("used_first", ["root", "nested"])
+@pytest.mark.parametrize("refitted", ["before the pickle", "after the pickle"])
+def test_a_step_that_a_pickle_shares_with_a_refitted_nested_pipeline_gets_both_fits(
+    tmp_path: Path, nested_first: bool, used_first: str, refitted: str
+) -> None:
+    # REGRESSION: a pickle of 0.0.4 holds one object for a step that is in a
+    # nested pipeline and beside it. The nested pipeline here is fitted again
+    # after the whole one. Each place reports the fit that it runs with,
+    # whichever pipeline is used first.
+    paths: list[Path] = [tmp_path / f"{number}.parquet" for number in range(2)]
+    for number, path in enumerate(paths):
+        pq.write_table(pa.table({"x": [10.0 * number, 10.0 * number + 2.0]}), path)
+    scaler: StandardScaler = StandardScaler(["x"], with_mean=False)
+    nested: Pipeline = Pipeline([("scale", scaler)])
+    steps: list[tuple[str, Transformer | Pipeline]] = [("nested", nested), ("beside", scaler)]
+    root: Pipeline = Pipeline(steps if nested_first else steps[::-1]).fit([paths[0]], threads=1)
+    if refitted == "before the pickle":
+        nested.fit([paths[1]], threads=1)
+    nested._steps = [("scale", root["beside"])]
+    root, nested = pickle.loads(pickle.dumps((root, nested)))
+    if refitted == "after the pickle":
+        nested.fit([paths[1]], threads=1)
+    for pipeline in (root, nested) if used_first == "root" else (nested, root):
+        assert pipeline.transform_dict({"x": 0.0}) == {"x": 0.0}
+    assert root["nested"] is nested
+    assert root["beside"].mean_ == {"x": 1.0}
+    assert nested["scale"].mean_ == {"x": 11.0}
+    assert json.loads(nested.stages_state())["scale"]["means"] == {"x": 11.0}
 
 
 @pytest.mark.parametrize("nested", [False, True])
@@ -2896,6 +2989,9 @@ def test_the_first_use_of_an_unpickled_pipeline_leaves_a_newer_fit_of_its_step(
     assert root.transform_dict({"u": "b"}) == {"u": 2}
     assert fitted.transform_dict({"u": "b"}) == {"u": 1}
     assert encoder.label_maps_ == {"u": {"b": 1, "c": 2}}
+    if nested and not alone:
+        with pytest.raises(RuntimeError, match="^Pipeline 'other' is a step of a larger pipeline"):
+            step.transform_dict({"u": "b"})
 
 
 def test_overlapping_fits_of_a_repeated_step_leave_the_steps_of_the_one_that_ends_last(
@@ -2994,13 +3090,15 @@ import sys
 
 from fast_feature_transform import MinMaxScaler, Pipeline
 from fast_feature_transform.pipeline import _holding
+from fast_feature_transform.transformers import Transformer
 
 path = sys.argv[1]
 signal.signal(signal.SIGINT, signal.default_int_handler)
 monitoring = sys.monitoring
 tool = monitoring.DEBUGGER_ID
 monitoring.use_tool_id(tool, "interrupts")
-functions = [Pipeline.fit, Pipeline._to_tree, Pipeline._adopt, Pipeline._bind_stages, Pipeline._ensure_bound, _holding]
+functions = [Pipeline.fit, Pipeline._to_tree, Pipeline._adopt, Pipeline._bind_stages, Pipeline._ensure_bound]
+functions += [Transformer._bind, _holding]
 codes = {}
 for function in functions:
     code = function.__code__
@@ -3113,8 +3211,8 @@ def test_an_interrupt_at_each_instruction_that_takes_a_lock_or_binds_leaves_ever
     used: list[Any] = [{"x": 1.0}, "Pipeline 'nested' is a step of a larger pipeline"]
     assert [row for row in results["first use"] if row[1] is None or row[2] != used] == []
     # Each function ran, and the interrupts landed both in the fit and after it.
-    assert {row[0] for row in results["x"]} == {"fit", "_to_tree", "_adopt", "_bind_stages", "_holding"}
-    assert {row[0] for row in results["first use"]} == {"_ensure_bound", "_bind_stages", "_holding"}
+    assert {row[0] for row in results["x"]} == {"fit", "_to_tree", "_adopt", "_bind_stages", "_bind", "_holding"}
+    assert {row[0] for row in results["first use"]} == {"_ensure_bound", "_bind_stages", "_bind", "_holding"}
     for kind in ("missing", "x"):
         assert {row[1] for row in results[kind]} == {"in the call", "after the call"}
 
@@ -3272,4 +3370,4 @@ def test_unpickling_repeated_steps_at_two_levels_gives_each_its_own_binding(tmp_
     assert isinstance(second, Pipeline)
     steps = [step for _, step in first.steps + second.steps]
     assert len({id(step) for step in steps}) == 4
-    assert [vars(step)["_binding"][1] for step in steps] == ["first.a", "first.b", "second.a", "second.b"]
+    assert [vars(step)["_unpickled_binding"][1] for step in steps] == ["first.a", "first.b", "second.a", "second.b"]
