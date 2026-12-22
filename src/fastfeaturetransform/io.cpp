@@ -1470,7 +1470,7 @@ ParquetSource::ParquetSource(const std::vector<std::string>& files, unsigned wor
       for (std::size_t i = 0; i < fields.size(); ++i) {
         if (prepared.fields[i] == fields[i]) continue;
         throw Error(file.path + ": column '" + schema_.cols[i].first + "' has a different nested type than " +
-                    files_.front().path);
+                    files_.front().path + " (the types print alike, but their fields differ)");
       }
     }
     for (int group = 0; group < file.metadata->num_row_groups(); ++group) {

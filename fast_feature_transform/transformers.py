@@ -2,7 +2,8 @@
 
 Transformers hold kernel parameters only; fit and transform execute in the
 C++ core. After fit, fitted state lives in C++ and the properties here return
-copies of its tables. Editing a copy leaves every later read unchanged.
+copies of its tables. Editing a copy leaves every later read unchanged. Each
+read copies the whole table, so keep the result to read it many times.
 """
 
 import contextlib
@@ -896,7 +897,7 @@ class LabelEncoder(Transformer):
 
     @property
     def label_maps_(self) -> dict[str, dict[str, int]]:
-        """Fitted category -> index maps, materialized from the C++ core.
+        """Fitted category -> index maps; each read returns a new copy.
 
         Returns:
             Mapping of column name to its category -> index map.
@@ -1283,7 +1284,7 @@ class CountEncoder(Transformer):
 
     @property
     def counts_(self) -> dict[str, dict[str, int]]:
-        """Fitted category -> count tables, materialized from the C++ core.
+        """Fitted category -> count tables; each read returns a new copy.
 
         Returns:
             Mapping of column name to its category -> count table.
@@ -1876,7 +1877,7 @@ class _TargetBlend(Transformer):
 
     @property
     def values_(self) -> dict[str, dict[str, float]]:
-        """Fitted category -> encoded value tables, materialized from the C++ core.
+        """Fitted category -> encoded value tables; each read returns a new copy.
 
         Returns:
             Mapping of column name to its category -> value table.
@@ -2158,7 +2159,7 @@ class _ShrinkageEncoder(Transformer):
 
     @property
     def values_(self) -> dict[str, dict[str, float]]:
-        """Fitted category -> encoded value tables, materialized from the C++ core.
+        """Fitted category -> encoded value tables; each read returns a new copy.
 
         Returns:
             Mapping of column name to its category -> value table.
@@ -2197,7 +2198,9 @@ class JamesSteinEncoder(_ShrinkageEncoder):
     * ``pooled`` assumes one variance for every category:
       ``variance = var(y) / (N / K)``, ``SSE = sum (m_c - prior)^2``,
       ``B = clip((K - 3) * variance / SSE, 0, 1)``, and the value is
-      ``prior + (1 - B) * (m_c - prior)``.
+      ``prior + (1 - B) * (m_c - prior)``. With up to three categories
+      ``B`` is 0 and the value is ``m_c`` itself, where category_encoders
+      subtracts the prior and adds it back, which can change the last digits.
     * ``beta`` weighs a category by its size alone: ``w_c = n_c / (n_c + N)``.
 
     A column with as many categories as rows identifies the row, so every

@@ -96,8 +96,9 @@ make cpp-sanitize  # the C++ tests under AddressSanitizer and UndefinedBehaviorS
   `FFT_DEPS_DIR` to move it. Deleting it is safe: the next `make vcpkg` rebuilds it. On macOS, `make vcpkg` uses
   Homebrew to install `bison` and `pkg-config`, which Arrow's build needs. vcpkg builds everything with the CMake and
   ninja that its pinned checkout names, which it downloads, and not with the machine's. The triplets in `triplets/`
-  are vcpkg's own plus two settings: Parquet encryption is off, which keeps OpenSSL out of the extension, and macOS
-  builds target macOS 26. Changing a triplet rebuilds every dependency.
+  are vcpkg's own plus a few settings: Parquet encryption is off, which keeps OpenSSL out of the extension, macOS
+  builds target macOS 26, and the Linux triplets work around two build failures in the manylinux_2_28 images.
+  Changing a triplet rebuilds every dependency.
 - **The extension** links its own static Arrow and keeps it private, so it can share a process with pyarrow. It exports
   only the Python module initialization function on Linux and macOS.
 
@@ -189,8 +190,9 @@ python benchmark/profile_kernels.py build/kernels/fft_kernel_benchmark --stage t
 
 First add the version's entry to `CHANGELOG.md` on `master`; it doubles as the release notes. Then, on GitHub's
 Releases page, draft a new release: type a new tag, `v` and a version such as `v0.0.2` (created on publish), keep the
-target `master`, paste the notes and publish. Tick "Set as a pre-release" only for a pre-release, whose tag ends in
-`a`, `b` or `rc` and a number, such as `v0.0.2rc1`. setuptools-scm takes the version from the tag.
+target `master`, paste the notes and publish. Join each paragraph and list item of the notes into one line first,
+because GitHub shows every line break. Tick "Set as a pre-release" only for a pre-release, whose tag ends in `a`, `b` or
+`rc` and a number, such as `v0.0.2rc1`. setuptools-scm takes the version from the tag.
 
 Publishing runs `.github/workflows/release.yaml`:
 

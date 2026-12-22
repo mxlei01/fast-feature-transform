@@ -3173,7 +3173,12 @@ def test_repeated_steps_keep_their_own_fitted_state(tmp_path: Path, nested: bool
     assert root["first"] is step
     assert root["second"] is not step
     root.save(tmp_path / "saved")
-    for pipe in (root, pickle.loads(pickle.dumps(root)), Pipeline.load(tmp_path / "saved")):
+    # A pickle of 0.0.4 holds one object for both steps.
+    again = StandardScaler(["x"])
+    shared = Pipeline([("scale", again)]) if nested else again
+    old = Pipeline.__new__(Pipeline)
+    old.__setstate__({**root.__getstate__(), "steps": [("first", shared), ("second", shared)]})
+    for pipe in (root, old, pickle.loads(pickle.dumps(root)), Pipeline.load(tmp_path / "saved")):
         for name, expected in (("first", 15.0), ("second", 0.0)):
             item = pipe[name]
             fitted = item["scale"] if isinstance(item, Pipeline) else item
@@ -3194,10 +3199,13 @@ def test_unpickling_repeated_steps_at_two_levels_gives_each_its_own_binding(tmp_
     root = Pipeline([("first", pair), ("second", pair)]).fit([path])
 
     # Restore the shared objects that an older pickle held at both levels.
-    shared = Pipeline([("a", scaler), ("b", scaler)])
+    loaded = StandardScaler(["x"])
+    shared = Pipeline([("a", loaded), ("b", loaded)])
     restored = Pipeline.__new__(Pipeline)
     restored.__setstate__({**root.__getstate__(), "steps": [("first", shared), ("second", shared)]})
     first, second = restored["first"], restored["second"]
     assert isinstance(first, Pipeline)
     assert isinstance(second, Pipeline)
-    assert len({id(step) for _, step in first.steps + second.steps}) == 4
+    steps = [step for _, step in first.steps + second.steps]
+    assert len({id(step) for step in steps}) == 4
+    assert [vars(step)["_binding"][1] for step in steps] == ["first.a", "first.b", "second.a", "second.b"]

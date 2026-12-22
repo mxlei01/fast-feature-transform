@@ -253,7 +253,9 @@ class Pipeline:
 
         If one object occurs more than once in the tree, the first step
         keeps it at fit and each later step gets a shallow copy with its
-        own fitted state. This applies to nested pipelines too.
+        own fitted state. This applies to nested pipelines too. A parameter
+        assigned on the object after that reaches the first step only, so
+        assign it on every step before fitting again.
 
         A new list every time, holding the same step objects: the fitted plan
         lives in C++ and cannot be edited from Python, so a list that reached
