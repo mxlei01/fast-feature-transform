@@ -891,7 +891,7 @@ class LabelEncoder(Transformer):
 
     @property
     def label_maps_(self) -> dict[str, dict[str, int]]:
-        """Fitted category -> index maps, copied from the C++ core at each read.
+        """Fitted category -> index maps; each read returns a new copy.
 
         Returns:
             Mapping of column name to its category -> index map.
@@ -1273,7 +1273,7 @@ class CountEncoder(Transformer):
 
     @property
     def counts_(self) -> dict[str, dict[str, int]]:
-        """Fitted category -> count tables, copied from the C++ core at each read.
+        """Fitted category -> count tables; each read returns a new copy.
 
         Returns:
             Mapping of column name to its category -> count table.
@@ -1866,7 +1866,7 @@ class _TargetBlend(Transformer):
 
     @property
     def values_(self) -> dict[str, dict[str, float]]:
-        """Fitted category -> encoded value tables, copied from the C++ core at each read.
+        """Fitted category -> encoded value tables; each read returns a new copy.
 
         Returns:
             Mapping of column name to its category -> value table.
@@ -2148,7 +2148,7 @@ class _ShrinkageEncoder(Transformer):
 
     @property
     def values_(self) -> dict[str, dict[str, float]]:
-        """Fitted category -> encoded value tables, copied from the C++ core at each read.
+        """Fitted category -> encoded value tables; each read returns a new copy.
 
         Returns:
             Mapping of column name to its category -> value table.

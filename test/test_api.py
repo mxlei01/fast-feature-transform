@@ -3199,7 +3199,8 @@ def test_unpickling_repeated_steps_at_two_levels_gives_each_its_own_binding(tmp_
     root = Pipeline([("first", pair), ("second", pair)]).fit([path])
 
     # Restore the shared objects that an older pickle held at both levels.
-    shared = Pipeline([("a", scaler), ("b", scaler)])
+    loaded = StandardScaler(["x"])
+    shared = Pipeline([("a", loaded), ("b", loaded)])
     restored = Pipeline.__new__(Pipeline)
     restored.__setstate__({**root.__getstate__(), "steps": [("first", shared), ("second", shared)]})
     first, second = restored["first"], restored["second"]
