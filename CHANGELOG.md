@@ -1,5 +1,63 @@
 # Changelog
 
+## 0.0.6
+
+Pipelines and pickles saved by 0.0.1 to 0.0.5 load in this version and answer as they do in 0.0.5, and 0.0.5 loads those
+saved by this version. The version that runs a transform decides the `RobustScaler` case below, and 0.0.5 raises
+`EngineError` when a `Cast` fitted by this version meets a duration in a file.
+
+Fixed:
+
+- Files whose vectors or maps differ only in whether an element or a value may be null can be read together again.
+  0.0.5 raised `EngineError` for them.
+- `Cast` reads a duration as the integer that Parquet stores for it, the count of its unit. Parts keep a duration as
+  one since 0.0.5, and no step could turn it into a number. `Cast({"wait": "i64"})` gives a second pipeline the
+  integers that a part written by 0.0.4 held. The fit does not keep the unit, so a file in another unit gives other
+  integers. A vector of durations stays refused.
+- A fit keeps the values that outgrow its 64 MiB in one temporary file. It used to make a file for each group, column
+  and thread. On an Apple M4 with other programs running, a median over 1,000,000 rows and 100,000 keys took 25 to 41 s
+  on ten threads and 0.2 s on one. It takes 0.3 and 0.1 s now. The file loses its name as soon as it is open, so a fit
+  that is killed leaves nothing in `temp_dir`.
+- `RobustScaler` returns the quotient wherever it fits in f64, also if the distance from the center does not. For
+  -1.2e308 and three times 8.9e307 it gives -4, 0, 0 and 0, where 0.0.5 gave -inf for the first. The median of two
+  values whose sum overflows is their midpoint. 1e308 and 1.2e308 have a center of 1.1e308, where the fit was refused.
+- `PowerTransformer` fits a constant column at any number of rows. It used to fit three rows of 1e300 and refuse seven.
+- `transform_parquet` lists the output directory before it deletes an old part, and refuses a directory named like a
+  part before anything is deleted. 0.0.5 had deleted the parts listed before it. An old part that something else
+  removes meanwhile counts as deleted, as in 0.0.4.
+- `Pipeline.save` writes a temporary file of its own. All saves wrote `manifest.json.tmp`, and two processes that saved
+  to one directory at the same time could leave a manifest that does not load, as 219 of 2,000 such pairs did. If that
+  name was a symbolic link to `manifest.json`, the save replaced the saved pipeline with a link to itself.
+- A fixed-shape tensor of durations keeps its type in a part that holds no other duration, where it came back as lists
+  of integers. A list view of strings beside a duration keeps its type too, where it came back as a list view of
+  dictionaries.
+- Files whose columns are Arrow opaque types over different structs raise `EngineError`, as other nested columns do
+  since 0.0.5. Their parts read together in PyArrow gave nulls for the second file.
+- Once every call has returned, a step has its newest fit. The first use of an unpickled pipeline used to put the fit it
+  was pickled with back on a nested pipeline or step that had been fitted since, and three overlapping fits of a
+  pipeline that lists one step twice could leave the second one on an older fit.
+- A `KeyboardInterrupt` during a fit or the first use of a loaded pipeline no longer leaves the pipeline locked. The
+  next fit could wait forever.
+
+Changed:
+
+- `transform_memmap` and `parquet_to_memmap` refuse a leftover `data.mmap.tmp` or `index.json.tmp` before they write a
+  row, and the message says to remove the file if no run is using it. 0.0.5 found a leftover `index.json.tmp` only after
+  it had written every row.
+- A message suggests a cast only for a column type that `Cast` reads, and says which values it takes. Dates, times,
+  decimals and lists used to get the advice too. For a bool or a float column, a categorical encoder names both casts
+  that lead to utf8. A `GroupAgg` key and a memmap get the advice too.
+- The error for nested columns that differ between files says that their types print alike.
+
+Costs more:
+
+- With hundreds of groups of tens of thousands of values each, the temporary file of a fit takes about twice the space
+  of the old files. A median over 20,000,000 rows and 500 keys took 271 to 280 MB on ten threads, where 0.0.5 took 138
+  to 150. A limit on file size (`ulimit -f`) now applies to all the spilled values of a fit together.
+- Spilled values that have left the page cache are read more slowly where they belong to a few large columns or groups,
+  because their pieces alternate in the file. On an external drive of the same Mac a test program read them at 310 to
+  322 MB/s, and at 770 to 867 MB/s from separate files.
+
 ## 0.0.5
 
 A saved pipeline or pickle keeps the numbers it fitted. Fit again to get the corrected integer median, pooled category
@@ -7,6 +65,10 @@ mean, quartiles or mean of a constant column below. The version running a transf
 Yeo-Johnson identity and how to name a product. If a later step uses the old name of a product, change it and fit
 again. For example, after `PolynomialFeatures(columns=["", "x"], degree=(2, 2))`, change `Select(["x"])` to
 `Select(["*x"])`. The old pipeline loads, but the selection raises `EngineError` when it asks for the missing `x`.
+Version 0.0.4 loads what this version saves. Its answers differ in those two cases, its batch path can still end the
+process on a column named `""` (see below), and its parts hold a duration as an integer. A pipeline that 0.0.4 fitted
+on such a part cannot read the parts of this version. Put `Cast({"wait": "i64"})` in front, with version 0.0.6 or
+later, and fit it again.
 
 Fixed:
 
@@ -23,18 +85,23 @@ Fixed:
 - `GroupAgg` takes the median of integers before rounding to f64. For -10^18 and 10^18 + 63 the median is 31.5, as
   the mean is. Rounding each integer first gave 0.
 - `JamesSteinEncoder(model="pooled")` keeps the category mean at zero shrinkage. With two categories, each seen
-  twice, and targets 1 and 1 for one and 1e17 and 1e17 for the other, the first gives 1 where 0.0.4 gave 0.
+  twice, and targets 1 and 1 for one and 1e17 and 1e17 for the other, the first gives 1 where 0.0.4 gave 0. The
+  shrinkage is always zero with up to three categories, so other values can differ from 0.0.4 and category_encoders
+  in the last digits there: 1.3333333333333333 in place of 1.3333333333333335.
 - `RobustScaler` on -1e308 and 1e308 fits a scale of 1e308 and gives -1 and 1. The difference of the two values
-  overflows, but both quartiles and their difference fit in f64. The scale used to be 1. Asking for the full range
-  still raises `EngineError`.
+  overflows, but both quartiles and their difference fit in f64. The scale used to be 1. A range whose width does
+  not fit in f64 raises `EngineError`, also where the scale used to be 1, such as `quantile_range=(5, 95)` here. A
+  value whose distance from the center overflows is transformed to an infinity.
 - A fit or transform on several Parquet files compares nested fields even when their types print alike. A struct
   with two i64 fields named `a` and `b` and one with a single i64 field named `a: int64, b` now raise `EngineError`.
-  Reading the two output parts together in PyArrow used to give nulls for both fields of the second row.
+  Reading the two output parts together in PyArrow used to give nulls for both fields of the second row. Vectors or
+  maps that differ only in whether an element or a value may be null raise it too, where 0.0.4 read them together.
 - Passing a duration through to Parquet keeps its unit for readers that use the Arrow schema, also inside a list.
   Five milliseconds came back as the integer 5 in 0.0.4. A part that holds a duration now carries the Arrow schema.
 - Each occurrence of a step reports its own fitted state, also in a nested pipeline or a pickle saved by 0.0.4.
   With one `StandardScaler` used twice on 10 and 20, the means are 15 and 0. Both used to read 0 until a save and
-  load. The first occurrence keeps the object passed in and each later one gets a shallow copy at fit.
+  load. The first occurrence keeps the object passed in and each later one gets a shallow copy at fit. A parameter
+  assigned on the object after that reaches the first occurrence only.
 - Editing a list or dictionary returned by a fitted attribute leaves later reads unchanged. Assigning to
   `mean_["x"]` or clearing a column of `label_maps_` used to change what the next read gave while the transform
   went on using the fitted values.
@@ -43,7 +110,15 @@ Changed:
 
 - `transform_parquet` raises `EngineError` before writing any new part if it cannot list the output directory or
   remove an old part. This includes a directory named like a part. A writable directory that refused a listing
-  used to let a run report success with rows from an earlier run beside the new ones.
+  used to let a run report success with rows from an earlier run beside the new ones. Old parts deleted before the
+  error are gone.
+- A part that holds a duration reads back as a duration in this package too. `parquet_to_memmap`, `Cast` and the steps
+  that need numbers refuse the column, where they took the integers of a part written by 0.0.4, and a step given no
+  columns leaves it out. Parts written by 0.0.4 and by this version cannot be read together if they hold one. To keep
+  the integers, cast the column to int64 in PyArrow before the transform.
+- In a part that holds a duration, the other columns keep the types of the source too. A large list or a fixed-size
+  list used to read back as a list. PyArrow 25 and older cannot read such a part if a fixed-size list in it is null in
+  some row.
 - `transform_memmap` and `parquet_to_memmap` raise `EngineError` when opening `data.mmap.tmp` or `index.json.tmp`
   if the name is already in use. If a temporary was another name for a published file, a failed write could erase
   that file's contents. If a run was interrupted, check that no writer is using its temporary files before removing
