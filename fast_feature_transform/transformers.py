@@ -16,8 +16,7 @@ import operator
 import os
 import shutil
 import tempfile
-import threading
-from collections.abc import Callable, Iterator, Sequence
+from collections.abc import Iterator, Sequence
 from pathlib import Path
 from typing import Any, ClassVar, Self, TypeGuard, TypeVar, overload, override
 
@@ -50,34 +49,8 @@ def _cached_manifest(handle: _core.FittedPipeline) -> str:
     return cached
 
 
-def _holding[T](lock: threading.RLock, call: Callable[[], T]) -> T:
-    """Make a call while holding a lock.
-
-    Args:
-        lock: The lock to hold.
-        call: The function to call.
-
-    Returns:
-        What the call returns.
-
-    """
-    # REGRESSION: the lock is taken inside the try. A KeyboardInterrupt that
-    # landed right after "with lock" had taken it, and before the block began,
-    # left the lock held for good, and the next fit waited for it forever. An
-    # interrupt that lands before the lock is taken makes release raise,
-    # because this thread does not hold it.
-    try:
-        lock.acquire()
-        return call()
-    finally:
-        try:
-            lock.release()
-        except RuntimeError:
-            pass
-
-
 def _unpickled_fit(manifest: str) -> _core.FittedPipeline:
-    """Load the fit that a pickle holds and mark its handle for ``_is_older_fit``.
+    """Load the fit that a pickle holds and mark its handle, so that it never replaces a newer fit.
 
     Args:
         manifest: The manifest JSON from the pickle.
@@ -89,28 +62,6 @@ def _unpickled_fit(manifest: str) -> _core.FittedPipeline:
     handle: _core.FittedPipeline = _core.FittedPipeline.load_json(manifest)
     setattr(handle, "_unpickled", True)  # noqa: B010
     return handle
-
-
-def _is_older_fit(handle: _core.FittedPipeline, current: _core.FittedPipeline | None, *, own: bool) -> bool:
-    """Tell whether a step already has a newer fit than the one about to be bound to it.
-
-    An unpickled pipeline loads its fit at its first use, and by then a step
-    can have been fitted again, on its own or in another pipeline. A fit of
-    its own is newer also when it comes from the pickle: a later fit of the
-    pipeline would have replaced it.
-
-    Args:
-        handle: The fit about to be bound.
-        current: The fit the step has, or None.
-        own: Whether the step has a fit of its own, not one of a pipeline
-            that holds it.
-
-    Returns:
-        True if ``handle`` comes from a pickle, and the step has a fit of its
-        own or one that does not come from a pickle.
-
-    """
-    return hasattr(handle, "_unpickled") and (own or (current is not None and not hasattr(current, "_unpickled")))
 
 
 def _integer(value: Any, what: str) -> int:
@@ -497,13 +448,6 @@ def _optional_columns(columns: object, what: str) -> list[str] | None:
 # outright (standalone) or is one step of a Pipeline.
 _Binding = tuple[_core.FittedPipeline, str, bool]
 
-# Held while a step compares the fit it has with another and takes that one.
-_STEP_LOCK: threading.RLock = threading.RLock()
-# A process forked while another thread holds the lock has no thread that
-# releases it, and would wait for good at the next step it binds. A fork
-# therefore waits for the lock, and both processes release it.
-os.register_at_fork(before=_STEP_LOCK.acquire, after_in_parent=_STEP_LOCK.release, after_in_child=_STEP_LOCK.release)
-
 
 class Transformer:
     """Base transformer: declares a kernel and its parameters; execution lives in C++.
@@ -521,6 +465,11 @@ class Transformer:
     # sees the old fit or the new one, never the handle of one fit with the
     # stage name or the ownership of the other.
     _binding: _Binding | None = None
+    # The fit that an unpickled pipeline gave this step at its first use. It
+    # counts only while _binding is None, because every other fit is newer:
+    # one made since the pickle was loaded, and one of its own that the step
+    # was pickled with, which a later fit of the pipeline would have replaced.
+    _unpickled_binding: _Binding | None = None
     # The fitted state, with the binding it was read from. A read that a
     # refit overtakes stores the old fit's state after the refit cleared the
     # cache; the next read finds that binding replaced and reads again.
@@ -788,6 +737,7 @@ class Transformer:
         # crashed the process.
         state: dict[str, Any] = self.__dict__.copy()
         binding: _Binding | None = state.pop("_binding", None)
+        state.pop("_unpickled_binding", None)
         state.pop("_state_cache", None)
         if binding is not None and binding[2]:
             state["_manifest"] = _cached_manifest(binding[0])
@@ -816,21 +766,18 @@ class Transformer:
             standalone: Whether this transformer owns the handle outright.
 
         """
-
-        def bind() -> Any:
-            # REGRESSION: a fit made since a pipeline was unpickled stays, and
-            # so does a fit of its own that the step was pickled with. The
-            # first use of the pipeline used to replace both by its older one.
-            if self._binding is not None and _is_older_fit(handle, self._binding[0], own=self._binding[2]):
-                return None
-            old: Any = (self._binding, self._state_cache)
-            self._binding = (handle, stage, standalone)
-            self._state_cache = None
-            return old  # freeing a large fit takes a while, so not under the lock
-
-        # REGRESSION: a fit on another thread could end after the comparison,
-        # and the older fit was then stored over it.
-        _holding(_STEP_LOCK, bind)
+        binding: _Binding = (handle, stage, standalone)
+        # REGRESSION: the first use of an unpickled pipeline stores its fit
+        # apart from a newer one of the step. It used to replace a fit made
+        # since then, or one of its own that the step was pickled with. A
+        # comparison of the two alone would miss a fit that ends on another
+        # thread right after it.
+        if standalone or not hasattr(handle, "_unpickled"):
+            self._binding = binding
+            self._unpickled_binding = None
+        elif self._binding is None:
+            self._unpickled_binding = binding
+        self._state_cache = None  # releases the old fit's state
 
     def _require_binding(self) -> _Binding:
         """Return the binding, read once, or raise if this transformer is unfitted.
@@ -843,7 +790,12 @@ class Transformer:
             RuntimeError: If the transformer has not been fitted.
 
         """
+        # In this order: a fit on another thread sets _binding before it
+        # clears _unpickled_binding, so one of the two reads finds a fit.
+        unpickled: _Binding | None = self._unpickled_binding
         binding: _Binding | None = self._binding
+        if binding is None:
+            binding = unpickled
         if binding is None:
             raise RuntimeError(f"{type(self).__name__} is not fitted")
         return binding
@@ -877,8 +829,11 @@ class Transformer:
         # A cached state is returned here rather than through _state_of:
         # the two calls made a cached fitted attribute read take 81 ns
         # instead of 59 ns (Apple M4, one thread). An unfitted transformer
-        # goes through _require_binding for its error.
+        # goes through _require_binding for its error, and so does one whose
+        # newer fit ends between the two reads here.
         binding: _Binding | None = self._binding
+        if binding is None:
+            binding = self._unpickled_binding
         cached: tuple[_Binding, dict[str, Any]] | None = self._state_cache
         if cached is not None and cached[0] is binding:
             return cached[1]

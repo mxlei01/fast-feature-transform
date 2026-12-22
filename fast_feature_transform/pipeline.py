@@ -12,7 +12,7 @@ import copy
 import json
 import operator
 import threading
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable
 from functools import partial
 from pathlib import Path
 from typing import Any, Self, SupportsIndex, overload
@@ -59,8 +59,6 @@ from fast_feature_transform.transformers import (
     _check_threads,
     _directory_path,
     _fit_engine,
-    _holding,
-    _is_older_fit,
     _output_directory,
     _ParquetPaths,
     _PathT,
@@ -99,6 +97,33 @@ class _Fit:
     def __init__(self) -> None:
         """Start the fit."""
         self.running: bool = True
+
+
+def _holding[T](lock: threading.RLock, call: Callable[[], T]) -> T:
+    """Make a call while holding a lock.
+
+    Args:
+        lock: The lock to hold.
+        call: The function to call.
+
+    Returns:
+        What the call returns.
+
+    """
+    # REGRESSION: the lock is taken inside the try. A KeyboardInterrupt that
+    # landed right after "with lock" had taken it, and before the block began,
+    # left the lock held for good, and the next fit waited for it forever. An
+    # interrupt that lands before the lock is taken makes release raise,
+    # because this thread does not hold it, or ends the hold of a call around
+    # this one, which the interrupt ends as well.
+    try:
+        lock.acquire()
+        return call()
+    finally:
+        try:
+            lock.release()
+        except RuntimeError:
+            pass
 
 
 _SHELLS: dict[str, type[Transformer]] = {
@@ -225,6 +250,28 @@ def _validated_steps(steps: Iterable[Step]) -> list[Step]:
     if plain:
         return materialized
     return [(str.__str__(name), transformer) for name, transformer in materialized]
+
+
+def _separate(steps: list[Step], seen: set[int]) -> list[Step]:
+    """Give each later occurrence of a step in an unpickled tree an object of its own.
+
+    Args:
+        steps: The steps of one pipeline in the tree.
+        seen: Ids of the steps found so far.
+
+    Returns:
+        The steps, with a shallow copy of each that was found before.
+
+    """
+    separate: list[Step] = []
+    for name, step in steps:
+        if id(step) in seen:
+            step = copy.copy(step)
+        seen.add(id(step))
+        if isinstance(step, Pipeline):
+            step._steps = _separate(step._steps, seen)
+        separate.append((name, step))
+    return separate
 
 
 class Pipeline:
@@ -753,24 +800,27 @@ class Pipeline:
         """Restore from the pickled artifact manifest.
 
         The artifact is loaded lazily, on first use, and a root binds every
-        nested step at once, so nested pipelines inside it never load their
-        own copy.
+        nested step at once, so a nested pipeline inside it loads a fit of
+        its own only if it was fitted on its own.
 
         Args:
             state: State dict produced by __getstate__.
 
         """
         self._steps = state["steps"]
+        if state["manifest"] is not None:
+            # REGRESSION: a pickle of 0.0.4 or older holds one object for a
+            # step that occurs twice in the tree. Each occurrence has its own
+            # binding, so it needs an object of its own. The second bind used
+            # to overwrite the first, and both names reported what the second
+            # step learned.
+            self._steps = _separate(self._steps, set())
         self._binding = (None, state.get("prefix", ""), state["manifest"])
         self._bind_lock = threading.RLock()
         self._fits = ()
 
-    def _ensure_bound(self, seen: set[int] | None = None) -> _PipelineBinding:
+    def _ensure_bound(self) -> _PipelineBinding:
         """Load a deferred (unpickled) saved pipeline and bind every step to it, once.
-
-        Args:
-            seen: Ids of the steps already bound in the tree that holds this
-                pipeline, or None if no larger pipeline is being bound.
 
         Returns:
             The binding, read once after any load, so it holds no manifest.
@@ -784,8 +834,7 @@ class Pipeline:
             _, prefix, manifest = self._binding
             if manifest is None:  # another thread has loaded or fitted it meanwhile
                 return self._binding
-            ids: set[int] = set() if seen is None else seen
-            return self._bind_stages(_unpickled_fit(manifest), prefix=prefix, reading=None, seen=ids)
+            return self._bind_stages(_unpickled_fit(manifest), prefix=prefix, reading=None, seen=set())
 
         return _holding(self._bind_lock, load)
 
@@ -873,15 +922,18 @@ class Pipeline:
             The binding this pipeline has now.
 
         """
-        # As in Transformer._bind. A pipeline bound by a fit of a larger one has a prefix.
-        current, own_prefix, manifest = self._binding
-        fitted: bool = current is not None or manifest is not None
-        if _is_older_fit(handle, current, own=fitted and prefix != "" and own_prefix == ""):
-            return self._ensure_bound(seen)
+        # REGRESSION: the first use of a larger unpickled pipeline leaves a
+        # newer fit of this one, as Transformer._bind does: a fit made since
+        # then, or one of its own that this pipeline was pickled with. A
+        # pipeline that a larger one has bound has a prefix.
+        if hasattr(handle, "_unpickled") and prefix != "":
+            current, own_prefix, manifest = self._binding
+            own: bool = own_prefix == "" and (current is not None or manifest is not None)
+            if own or (current is not None and not hasattr(current, "_unpickled")):
+                return self._ensure_bound()
         steps: list[Step] = self._steps if reading is None else reading[id(self)][1]
-        # REGRESSION: each occurrence has its own binding, even when
-        # restoring a pickle that holds one object under two names. The
-        # second bind used to overwrite the first, so both names reported
+        # REGRESSION: each occurrence of a step in a fit has its own binding.
+        # The second bind used to overwrite the first, so both names reported
         # what the second step learned. A repeated pipeline needs a copy
         # of each step inside it too. Keep the lists a fit read intact.
         distinct: list[Step] | None = None
@@ -895,9 +947,7 @@ class Pipeline:
                 if distinct is None:
                     distinct = steps.copy()
                 distinct[index] = (name, step)
-            # When restoring a pickle, a repeated pipeline can already
-            # hold a copy made while binding its first occurrence.
-            seen.add(id(step))
+            seen.add(key)
             if isinstance(step, Pipeline):
                 # REGRESSION: another thread can be loading or fitting the
                 # nested pipeline, which binds its steps under its own lock.
@@ -910,7 +960,7 @@ class Pipeline:
         # copies because it read a list an earlier fit had made them for. A
         # third fit that ended in between had stored copies of its own, and
         # those kept its fit.
-        if reading is not None or distinct is not None:
+        if reading is not None:
             self._steps = steps if distinct is None else distinct
         # REGRESSION: the handle, the prefix and the cleared manifest are
         # published in one assignment, after every step: nothing observes a
