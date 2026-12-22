@@ -60,6 +60,12 @@ struct Schema {
   }
 };
 
+// Whether a type tag is that of a duration column. The whole tag counts: a
+// vector of durations is "duration[ms][2]".
+inline bool is_duration(const std::string& tag) {
+  return tag == "duration[s]" || tag == "duration[ms]" || tag == "duration[us]" || tag == "duration[ns]";
+}
+
 // what() is a C string, so it ends at a message's first NUL byte; message
 // keeps every byte, for the binding to raise the whole text.
 struct Error : std::runtime_error {

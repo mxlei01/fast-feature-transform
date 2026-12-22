@@ -56,7 +56,8 @@ inline CastTarget cast_target(const std::string& tag, const std::string& what) {
   return found->second;
 }
 
-// The family of a schema type tag that cast can read; nullopt otherwise.
+// The family of the type tag of a string, bool, integer or float column;
+// nullopt otherwise. Cast reads durations as well: see castable_family.
 inline std::optional<Family> family_of_tag(const std::string& tag) {
   static const std::unordered_map<std::string, Family> kFamilies{
       {"utf8", Family::Utf8},   {"bool", Family::Bool},   {"i8", Family::Integer},   {"i16", Family::Integer},
@@ -72,7 +73,7 @@ inline std::optional<Family> family_of_tag(const std::string& tag) {
 // its count of the column's unit, and nowhere else: a step that took one as a
 // number on its own would drop the unit without the caller asking for it.
 inline std::optional<Family> castable_family(const std::string& tag) {
-  if (tag.starts_with("duration[")) return Family::Integer;
+  if (is_duration(tag)) return Family::Integer;
   return family_of_tag(tag);
 }
 
@@ -107,7 +108,7 @@ inline bool cast_allowed(Family from, Family to) {
 inline std::string cast_refusal(const std::string& where, Family from, const CastTarget& target) {
   std::string message = where + ": cannot cast " + family_name(from) + " to " + target.tag;
   if (from == Family::Floating && target.family == Family::Utf8) {
-    message += " (a float has no single spelling; cast to an integer first)";
+    message += " (a float has no single spelling; cast to an integer first, if its values are whole)";
   }
   return message;
 }

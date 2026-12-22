@@ -21,6 +21,7 @@ from fast_feature_transform import (
     Select,
     StandardScaler,
     TargetEncoder,
+    parquet_to_memmap,
 )
 from helpers import read_rows, write_parquet
 
@@ -61,16 +62,20 @@ def test_a_numeric_id_must_be_cast_before_it_can_be_encoded(tmp_path: Path) -> N
         pa.array([1, 2], pa.decimal128(3)),
         pa.array([b"1", b"2"]),
         pa.array([[1], [2]]),
+        pa.array([[1, 2], [3, 4]], pa.list_(pa.duration("ms"), 2)),
     ],
     ids=lambda values: str(values.type),
 )
 def test_a_refused_column_is_told_to_cast_only_where_that_works(tmp_path: Path, values: pa.Array) -> None:
     # REGRESSION: a date, a decimal or a list was told to cast first, and
-    # Cast reads none of them. It did not read a duration either.
+    # Cast reads none of them. It did not read a duration either, and still
+    # reads no vector of durations.
     path: str = write_parquet(tmp_path / "in.parquet", pa.table({"x": values, "k": ["a", "b"]}))
     casts: dict[str, list[str]] = {
         "(cast it first)": ["i64"],
         "(cast it to a number first)": ["i64"],
+        "(cast it to an integer first)": ["i64"],
+        "(cast it to an integer first, if its values are whole)": ["i64"],
         "(cast it to utf8 first)": ["utf8"],
         "(cast it to an integer first, then to utf8)": ["i64", "utf8"],
         "(cast it to an integer first, if its values are whole, then to utf8)": ["i64", "utf8"],
@@ -81,6 +86,7 @@ def test_a_refused_column_is_told_to_cast_only_where_that_works(tmp_path: Path, 
         TargetEncoder("x", columns=["k"]),
         QuantileEncoder("x", columns=["k"]),
         GroupAgg("k", {"x": ["mean"]}),
+        GroupAgg("x", {"k": ["count"]}),
         LabelEncoder(["x"]),
     ):
         try:
@@ -126,6 +132,14 @@ def test_a_duration_that_the_target_cannot_hold_is_refused(tmp_path: Path) -> No
     source: str = write_parquet(tmp_path / "waits.parquet", table)
     with pytest.raises(EngineError, match="value 300 does not fit in i8"):
         Cast({"wait": "i8"}).fit([source]).transform_parquet([source], output_dir=tmp_path / "out")
+
+
+def test_a_duration_is_cast_before_it_is_written_to_a_memmap(tmp_path: Path) -> None:
+    source: str = write_parquet(tmp_path / "waits.parquet", pa.table({"wait": pa.array([5, -8], pa.duration("ms"))}))
+    with pytest.raises(EngineError, match=r"is duration\[ms\]; cast it to an integer before writing a memmap"):
+        parquet_to_memmap([source], output_dir=tmp_path / "refused")
+    Cast({"wait": "i64"}).fit([source]).transform_memmap([source], output_dir=tmp_path / "memmap")
+    assert np.fromfile(tmp_path / "memmap" / "data.mmap", np.int64).tolist() == [5, -8]
 
 
 def test_cast_output_types_are_exact_and_agree_with_the_record_path(tmp_path: Path) -> None:
@@ -246,7 +260,7 @@ _REFUSALS: list[tuple[str, pa.DataType, Any, str]] = [
         "utf8",
         pa.float64(),
         2.0,
-        "cannot cast a float to utf8 (a float has no single spelling; cast to an integer first)",
+        "cannot cast a float to utf8 (a float has no single spelling; cast to an integer first, if its values are whole)",
     ),
     ("utf8", pa.bool_(), True, "cannot cast a bool to utf8"),
     ("f64", pa.bool_(), True, "cannot cast a bool to f64"),

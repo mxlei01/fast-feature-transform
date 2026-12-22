@@ -944,7 +944,9 @@ class Cast(Transformer):
     Floats are never cast to strings, because ``1`` and ``1.0`` have no
     single spelling. A duration column is read as the integer Parquet stores
     for it, the count of its unit: five milliseconds are 5 in a column of
-    milliseconds and 5000 in one of microseconds. Nulls pass through. On the
+    milliseconds and 5000 in one of microseconds. The fit does not keep the
+    unit, and a file with another one is read without an error, so the files
+    of fit and transform need the same unit. Nulls pass through. On the
     record path the value's own type is the source, so a record gives a
     duration as that integer; a conversion outside the table is an error
     naming the key.

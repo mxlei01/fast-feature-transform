@@ -202,6 +202,13 @@ def test_group_agg_errors_on_integer_overflow_and_non_finite_floats(tmp_path: Pa
     path: str = write_parquet(tmp_path / "big.parquet", big)
     with pytest.raises(EngineError, match="the sum overflows a 64-bit integer"):
         GroupAgg(key="k", aggs={"n": ["sum"]}).fit([path])
+    # A cast to f64 helps where it is exact.
+    whole: str = write_parquet(tmp_path / "whole.parquet", pa.table({"k": ["x"] * 1024, "n": [2**53] * 1024}))
+    total: GroupAgg = GroupAgg(key="k", aggs={"n": ["sum"]})
+    with pytest.raises(EngineError, match=r"cast the column to f64 first, if no value is past 2\^53 in magnitude"):
+        total.fit([whole])
+    Pipeline([("cast", Cast({"n": "f64"})), ("total", total)]).fit([whole])
+    assert total.values_ == {"n_sum": [2.0**63]}
     # Only the sum overflows a 64-bit integer: max and mean of the same column do not.
     assert GroupAgg(key="k", aggs={"n": ["max", "mean"]}).fit([path]).values_ == {"n_max": [2**62], "n_mean": [2.0**62]}
 
