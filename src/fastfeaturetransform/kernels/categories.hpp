@@ -563,13 +563,13 @@ inline void bind_columns(const Schema& schema, const std::string& stage, std::ve
     if (type == nullptr) throw Error(stage + ": column '" + name + "' not found in input");
     if (*type != "utf8") {
       // Cast writes an integer as a string but no float or bool, and it
-      // reads no date, time, duration, decimal or list.
-      const std::optional<Family> family = family_of_tag(*type);
+      // reads no date, time, decimal or list.
+      const std::optional<Family> family = castable_family(*type);
       std::string advice;
-      if (family == Family::Integer) {
-        advice = " (cast it to utf8 first)";
-      } else if (family) {
-        advice = " (cast it to an integer first, then to utf8)";
+      if (family == Family::Integer) advice = " (cast it to utf8 first)";
+      if (family == Family::Bool) advice = " (cast it to an integer first, then to utf8)";
+      if (family == Family::Floating) {
+        advice = " (cast it to an integer first, if its values are whole, then to utf8)";
       }
       throw Error(stage + ": column '" + name + "' is " + *type + ", expected utf8" + advice);
     }

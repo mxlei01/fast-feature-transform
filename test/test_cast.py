@@ -18,6 +18,7 @@ from fast_feature_transform import (
     LabelEncoder,
     Pipeline,
     QuantileEncoder,
+    Select,
     StandardScaler,
     TargetEncoder,
 )
@@ -64,14 +65,15 @@ def test_a_numeric_id_must_be_cast_before_it_can_be_encoded(tmp_path: Path) -> N
     ids=lambda values: str(values.type),
 )
 def test_a_refused_column_is_told_to_cast_only_where_that_works(tmp_path: Path, values: pa.Array) -> None:
-    # REGRESSION: a date, a duration or a list was told to cast first, and
-    # Cast reads none of them.
+    # REGRESSION: a date, a decimal or a list was told to cast first, and
+    # Cast reads none of them. It did not read a duration either.
     path: str = write_parquet(tmp_path / "in.parquet", pa.table({"x": values, "k": ["a", "b"]}))
     casts: dict[str, list[str]] = {
         "(cast it first)": ["i64"],
         "(cast it to a number first)": ["i64"],
         "(cast it to utf8 first)": ["utf8"],
         "(cast it to an integer first, then to utf8)": ["i64", "utf8"],
+        "(cast it to an integer first, if its values are whole, then to utf8)": ["i64", "utf8"],
     }
     refusals: list[str] = []
     for step in (
@@ -96,6 +98,34 @@ def test_a_refused_column_is_told_to_cast_only_where_that_works(tmp_path: Path, 
             with pytest.raises(EngineError, match="which cast cannot read"):
                 Cast({"x": target}).fit([path])
     assert refusals
+
+
+@pytest.mark.parametrize("unit", ["s", "ms", "us", "ns"])
+def test_a_duration_is_cast_as_the_count_of_its_unit(tmp_path: Path, unit: str) -> None:
+    # REGRESSION: a part keeps a duration as one, and no step could turn it
+    # into a number, so a second pipeline could not use the column.
+    table: pa.Table = pa.table({"wait": pa.array([4, None, -8, 1], pa.duration(unit))})
+    source: str = write_parquet(tmp_path / "waits.parquet", table, row_group_size=3)
+    parts: list[Path] = Select(["wait"]).fit([source]).transform_parquet([source], output_dir=tmp_path / "parts")
+    assert pq.read_schema(parts[0]).field("wait").type == pa.duration(unit)
+    counts: dict[str, list[Any]] = {
+        "i64": [4, None, -8, 1],
+        "f32": [4.0, None, -8.0, 1.0],
+        "utf8": ["4", None, "-8", "1"],
+    }
+    for tag, expected in counts.items():
+        cast: Cast = Cast({"wait": tag}).fit(parts)
+        assert [row["wait"] for row in read_rows(cast.transform_parquet(parts, output_dir=tmp_path / tag))] == expected
+        assert [cast.transform_dict({"wait": count})["wait"] for count in counts["i64"]] == expected
+    scaled: Pipeline = Pipeline([("count", Cast({"wait": "i64"})), ("scale", StandardScaler(["wait"]))]).fit(parts)
+    assert scaled.transform_dict({"wait": -1}) == {"wait": 0.0}
+
+
+def test_a_duration_that_the_target_cannot_hold_is_refused(tmp_path: Path) -> None:
+    table: pa.Table = pa.table({"wait": pa.array([1, 300], pa.duration("s"))})
+    source: str = write_parquet(tmp_path / "waits.parquet", table)
+    with pytest.raises(EngineError, match="value 300 does not fit in i8"):
+        Cast({"wait": "i8"}).fit([source]).transform_parquet([source], output_dir=tmp_path / "out")
 
 
 def test_cast_output_types_are_exact_and_agree_with_the_record_path(tmp_path: Path) -> None:

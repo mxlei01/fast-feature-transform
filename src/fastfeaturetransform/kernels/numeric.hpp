@@ -313,9 +313,9 @@ inline void bind_numeric(const Schema& schema, const std::string& stage, std::ve
     if (type == nullptr) throw Error(stage + ": column '" + name + "' not found in input");
     if (!numeric(*type)) {
       // Cast has a family for every type it reads. It reads no date, time,
-      // duration, decimal or list, so the message does not suggest it there.
+      // decimal or list, so the message does not suggest it there.
       throw Error(stage + ": column '" + name + "' is " + *type + ", expected an integer or float column" +
-                  (family_of_tag(*type) ? " (cast it first)" : ""));
+                  (castable_family(*type) ? " (cast it first)" : ""));
     }
   }
 }

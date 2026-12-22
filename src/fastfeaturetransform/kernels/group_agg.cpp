@@ -626,7 +626,7 @@ class GroupAgg final : public Kernel {
     const std::string kind =
         family.has_value() ? std::string(family_name(*family)) + " column" : std::string("a column of that type");
     throw Error(where + " is " + tag + "; only count applies to " + kind +
-                (family ? " (cast it to a number first)" : ""));
+                (castable_family(tag) ? " (cast it to a number first)" : ""));
   }
 
   static std::string output_tag(const Column& column, Agg agg) {

@@ -337,7 +337,8 @@ class TargetBlend final : public Kernel {
       const std::optional<Family> family = family_of_tag(*target_type);
       if (family != Family::Integer && family != Family::Floating) {
         throw Error(stage + ": target column '" + target_ + "' is " + *target_type +
-                    ", expected an integer or float column" + (family ? " (cast it first)" : ""));
+                    ", expected an integer or float column" +
+                    (castable_family(*target_type) ? " (cast it first)" : ""));
       }
       target_family_ = *family;
     }

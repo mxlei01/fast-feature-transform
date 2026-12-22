@@ -68,6 +68,14 @@ inline std::optional<Family> family_of_tag(const std::string& tag) {
   return found->second;
 }
 
+// The family cast reads a column as. A duration counts as an integer here,
+// its count of the column's unit, and nowhere else: a step that took one as a
+// number on its own would drop the unit without the caller asking for it.
+inline std::optional<Family> castable_family(const std::string& tag) {
+  if (tag.starts_with("duration[")) return Family::Integer;
+  return family_of_tag(tag);
+}
+
 inline const char* family_name(Family family) {
   switch (family) {
     case Family::Integer:
@@ -241,6 +249,11 @@ inline bool already_target(const arrow::Array& array, const CastTarget& target) 
 inline std::shared_ptr<arrow::Array> cast_array(const std::shared_ptr<arrow::Array>& array, const CastTarget& target,
                                                 const std::string& stage, const std::string& name) {
   const std::string where = stage + ": column '" + name + "'";
+  if (array->type_id() == arrow::Type::DURATION) {
+    const auto counts = array->View(arrow::int64());
+    if (!counts.ok()) throw Error(where + ": " + counts.status().ToString());
+    return cast_array(*counts, target, stage, name);
+  }
   const Family from = family_of_array(*array, where);
   if (!cast_allowed(from, target.family)) throw Error(cast_refusal(where, from, target));
   if (already_target(*array, target)) return array;

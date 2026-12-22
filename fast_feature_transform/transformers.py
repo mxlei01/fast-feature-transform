@@ -942,9 +942,12 @@ class Cast(Transformer):
     2^53 in magnitude for f64 and 2^24 for f32, where every integer is exact;
     floats to integers only when whole and in range; bools to integers.
     Floats are never cast to strings, because ``1`` and ``1.0`` have no
-    single spelling. Nulls pass through. On the record path the value's own
-    type is the source; a conversion outside the table is an error naming
-    the key.
+    single spelling. A duration column is read as the integer Parquet stores
+    for it, the count of its unit: five milliseconds are 5 in a column of
+    milliseconds and 5000 in one of microseconds. Nulls pass through. On the
+    record path the value's own type is the source, so a record gives a
+    duration as that integer; a conversion outside the table is an error
+    naming the key.
     """
 
     kernel_id: ClassVar[str] = "cast"
