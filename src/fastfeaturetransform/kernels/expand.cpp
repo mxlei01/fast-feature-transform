@@ -1765,8 +1765,20 @@ class PowerTransform final : public Kernel {
     return standardize_ ? (transformed - fit.mean) / fit.scale : transformed;
   }
 
+  static bool all_equal(const SpillVector<double>& values) {
+    const double first = values.front();
+    bool equal = values.back() == first;
+    if (equal) values.for_each([&](std::size_t, double value) { equal = equal && value == first; });
+    return equal;
+  }
+
   // sklearn's _is_constant_feature over the column's mean and numpy variance.
+  // REGRESSION: an exact constant needs neither. The mean of seven copies of
+  // 1e300 rounds to the double beside it, and the square of that step
+  // overflowed, so whether such a column could be fitted depended on its
+  // number of rows.
   static bool constant_column(const SpillVector<double>& buffer, const std::string& where) {
+    if (all_equal(buffer)) return true;
     const auto count = static_cast<double>(buffer.size());
     const double mean = exact_sum(buffer, where, [](double value) { return value; }) / count;
     return constant_feature(numpy_variance(buffer, where), mean, count);
@@ -1842,11 +1854,8 @@ class PowerTransform final : public Kernel {
       // The constant check also catches nearly constant columns. Only an
       // exact constant can use its first value as the mean, avoiding a
       // rounding of the sum before division that can shift it by one ulp.
-      const double first = values.front();
-      bool equal = true;
-      values.for_each([&](std::size_t, double value) { equal = equal && value == first; });
-      if (equal) {
-        fit.mean = first == 0.0 ? 0.0 : first;
+      if (all_equal(values)) {
+        fit.mean = values.front() == 0.0 ? 0.0 : values.front();
         return;
       }
     }
