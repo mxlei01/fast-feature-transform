@@ -342,10 +342,17 @@ void require_parquet(const std::string& path) {
 // settles almost every batch in a tenth of the time Arrow's check takes. Null
 // slots count in that maximum, and Parquet leaves zeros there; when the
 // maximum is out of range, Arrow's check, which skips null slots, decides.
-void check_dictionary_indices(const arrow::ArrayData& column, const std::string& where, const std::string& name) {
+//
+// REGRESSION: a string that may not be null has no null slots, so its row in
+// a null struct holds index 0 like any other row. In a batch where every
+// struct is null (`absent`) the dictionary can be empty, and a valid file was
+// refused as corrupt. Index 0 needs no entry there.
+void check_dictionary_indices(const arrow::ArrayData& column, bool absent, const std::string& where,
+                              const std::string& name) {
   const auto& dictionary = static_cast<const arrow::DictionaryType&>(storage_type(*column.type));
   const arrow::DataType& index_type = *dictionary.index_type();
-  const auto entries = static_cast<uint64_t>(column.dictionary->length);
+  auto entries = static_cast<uint64_t>(column.dictionary->length);
+  if (absent && entries == 0) entries = 1;
   if (index_type.id() == arrow::Type::INT32) {
     const int32_t* values = column.GetValues<int32_t>(1);
     uint32_t largest = 0;
@@ -1631,15 +1638,18 @@ class ParquetSource::Reader final : public TaskReader {
   // Checks each leaf of `column` read as a dictionary against the dictionary
   // page of its chunk (see DictionaryChunk). A batch's arrays without
   // children are the leaves read, in the order of `leaves_`; `leaf` counts
-  // those visited so far. `absent` says that a struct around `column` is null
-  // in every row, so no row has a value here.
+  // those visited so far. `absent` says that the struct that holds `column`
+  // is null in every row, and that `column` may not be null itself. Arrow
+  // takes the nulls of a struct from one of its fields, and in a corrupt file
+  // another field can hold values all the same.
   void check_dictionaries(const arrow::ArrayData& column, bool absent, std::size_t& leaf, const File& file,
                           int row_group, const std::string& where, const std::string& name) {
     if (!column.child_data.empty()) {
-      const bool is_struct = storage_type(*column.type).id() == arrow::Type::STRUCT;
-      absent = is_struct && (absent || column.GetNullCount() == column.length);
-      for (const std::shared_ptr<arrow::ArrayData>& child : column.child_data) {
-        check_dictionaries(*child, absent, leaf, file, row_group, where, name);
+      const arrow::DataType& type = storage_type(*column.type);
+      const bool all_null = type.id() == arrow::Type::STRUCT && (absent || column.GetNullCount() == column.length);
+      for (std::size_t i = 0; i < column.child_data.size(); ++i) {
+        const bool required = !type.field(static_cast<int>(i))->nullable();
+        check_dictionaries(*column.child_data[i], all_null && required, leaf, file, row_group, where, name);
       }
       return;
     }
@@ -1673,10 +1683,7 @@ class ParquetSource::Reader final : public TaskReader {
         chunk.settled = true;
       }
     }
-    // REGRESSION: a leaf that may not be null has no null bitmap, so a row
-    // below a null struct holds index 0 like any other row. A batch without
-    // a value has an empty dictionary, and the file was refused as corrupt.
-    if (!absent) check_dictionary_indices(column, where, name);
+    check_dictionary_indices(column, absent, where, name);
   }
 
   // Arrow's reader does not name the column of a page it cannot decode, so

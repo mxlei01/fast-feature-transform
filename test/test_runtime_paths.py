@@ -326,6 +326,36 @@ def _nested_strings(kind: str) -> tuple[pa.Array, int]:
     return pa.MapArray.from_arrays(offsets, pa.array(words), strings), 0 if kind == "map keys" else 1
 
 
+@pytest.mark.parametrize("nullable", [True, False], ids=["may be null", "required"])
+def test_a_field_is_checked_also_where_another_field_says_that_the_struct_is_null(
+    tmp_path: Path, *, nullable: bool
+) -> None:
+    # Arrow takes the nulls of a struct from one of its fields. In this corrupt
+    # file the levels of "n" say that the struct is null in every row, and
+    # "name" holds a string in each, the last of them past the dictionary.
+    # Unchecked, that index ended the process in the statistics of the part.
+    kind: pa.DataType = pa.struct([("n", pa.int64()), pa.field("name", pa.string(), nullable=nullable)])
+    rows: list[dict[str, Any]] = [{"n": i, "name": _NESTED_ENTRIES[i % 13]} for i in range(52)]
+    clean, corrupt = tmp_path / "clean.parquet", tmp_path / "corrupt.parquet"
+    pq.write_table(pa.table({"c": pa.array(rows, kind)}), clean, compression="NONE", write_statistics=False)
+    n, name = (pq.read_metadata(clean).row_group(0).column(leaf) for leaf in range(2))
+    data: bytearray = bytearray(clean.read_bytes())
+    # A run of 52 rows (header 104) at level 2, a value, becomes one at level 0.
+    levels: int = data.index(bytes([2, 0, 0, 0, 104, 2]), n.data_page_offset, name.dictionary_page_offset)
+    data[levels + 5] = 0
+    # The dictionary page declares 12 entries instead of 13, as below.
+    entries: int = data.index(b"\x4c\x15\x1a", name.dictionary_page_offset, name.data_page_offset)
+    data[entries + 2] = 24
+    corrupt.write_bytes(bytes(data))
+    model: Select = Select(["c"]).fit([clean])
+    message: str = re.escape(
+        f"{corrupt}: failed to read row group 0: column 'c' has a dictionary index outside its dictionary: "
+        "Index 12 out of bounds"
+    )
+    with pytest.raises(EngineError, match=message):
+        model.transform_parquet([corrupt], output_dir=tmp_path / "out")
+
+
 # REGRESSION: strings inside a list, large list, struct or map are read as a
 # dictionary in a child array, and their indices are checked as a top-level
 # column's are; strings inside a fixed-size list are read plain, Arrow's
