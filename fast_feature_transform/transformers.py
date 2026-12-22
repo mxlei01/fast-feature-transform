@@ -48,6 +48,38 @@ def _cached_manifest(handle: _core.FittedPipeline) -> str:
     return cached
 
 
+def _unpickled_fit(manifest: str) -> _core.FittedPipeline:
+    """Load the fit that a pickle holds and mark its handle for ``_is_older_fit``.
+
+    Args:
+        manifest: The manifest JSON from the pickle.
+
+    Returns:
+        The fitted C++ pipeline.
+
+    """
+    handle: _core.FittedPipeline = _core.FittedPipeline.load_json(manifest)
+    setattr(handle, "_unpickled", True)  # noqa: B010
+    return handle
+
+
+def _is_older_fit(handle: _core.FittedPipeline, current: _core.FittedPipeline | None) -> bool:
+    """Tell whether a step already has a newer fit than the one about to be bound to it.
+
+    An unpickled pipeline loads its fit at its first use, and by then a step
+    can have been fitted again, on its own or in another pipeline.
+
+    Args:
+        handle: The fit about to be bound.
+        current: The fit the step has, or None.
+
+    Returns:
+        True if ``handle`` comes from a pickle and ``current`` from a fit.
+
+    """
+    return hasattr(handle, "_unpickled") and current is not None and not hasattr(current, "_unpickled")
+
+
 def _integer(value: Any, what: str) -> int:
     """Accept an integer from -2**63 to 2**63 - 1, as a plain int.
 
@@ -724,7 +756,7 @@ class Transformer:
         stage: str | None = state.pop("_stage_name", None)
         self.__dict__.update(state)
         if manifest is not None and stage is not None:
-            self._bind(_core.FittedPipeline.load_json(manifest), stage, standalone=True)
+            self._bind(_unpickled_fit(manifest), stage, standalone=True)
 
     def _bind(self, handle: _core.FittedPipeline, stage: str, *, standalone: bool) -> None:
         """Attach the fitted C++ pipeline handle this transformer belongs to.
@@ -735,6 +767,10 @@ class Transformer:
             standalone: Whether this transformer owns the handle outright.
 
         """
+        # REGRESSION: a fit made since a pipeline was unpickled stays. The
+        # first use of the pipeline used to replace it by the older one.
+        if self._binding is not None and _is_older_fit(handle, self._binding[0]):
+            return
         self._binding = (handle, stage, standalone)
         self._state_cache = None  # releases the old fit's state
 

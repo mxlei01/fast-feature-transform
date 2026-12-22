@@ -12,7 +12,8 @@ import copy
 import json
 import operator
 import threading
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable
+from functools import partial
 from pathlib import Path
 from typing import Any, Self, SupportsIndex, overload
 
@@ -58,11 +59,13 @@ from fast_feature_transform.transformers import (
     _check_threads,
     _directory_path,
     _fit_engine,
+    _is_older_fit,
     _output_directory,
     _ParquetPaths,
     _PathT,
     _source_paths,
     _StrPath,
+    _unpickled_fit,
 )
 
 TransformInput = dict[str, Any] | _ParquetPaths[_PathT]
@@ -95,6 +98,32 @@ class _Fit:
     def __init__(self) -> None:
         """Start the fit."""
         self.running: bool = True
+
+
+def _holding[T](lock: threading.RLock, call: Callable[[], T]) -> T:
+    """Make a call while holding a lock.
+
+    Args:
+        lock: The lock to hold.
+        call: The function to call.
+
+    Returns:
+        What the call returns.
+
+    """
+    # REGRESSION: the lock is taken inside the try. A KeyboardInterrupt that
+    # landed right after "with lock" had taken it, and before the block began,
+    # left the lock held for good, and the next fit waited for it forever. An
+    # interrupt that lands before the lock is taken makes release raise,
+    # because this thread does not hold it.
+    try:
+        lock.acquire()
+        return call()
+    finally:
+        try:
+            lock.release()
+        except RuntimeError:
+            pass
 
 
 _SHELLS: dict[str, type[Transformer]] = {
@@ -241,7 +270,7 @@ class Pipeline:
         """
         self._steps: list[Step] = _validated_steps(steps)
         self._binding: _PipelineBinding = (None, "", None)
-        self._bind_lock: threading.Lock = threading.Lock()
+        self._bind_lock: threading.RLock = threading.RLock()
         # The fits that have read the steps, running or ended; the steps
         # setter refuses while one of them runs. Replaced under _bind_lock, as
         # _steps is, and never changed in place.
@@ -299,9 +328,12 @@ class Pipeline:
         # them in between.
         self._refuse_new_steps()
         validated: list[Step] = _validated_steps(steps)
-        with self._bind_lock:
+
+        def assign() -> None:
             self._refuse_new_steps()
             self._steps = validated
+
+        _holding(self._bind_lock, assign)
 
     def fit(
         self,
@@ -694,7 +726,7 @@ class Pipeline:
         """
         clone: Pipeline = type(self).__new__(type(self))
         clone.__dict__.update(self.__dict__)
-        clone._bind_lock = threading.Lock()
+        clone._bind_lock = threading.RLock()
         # The copy is not being fitted: a fit of the original read the steps
         # of the original only.
         clone._fits = ()
@@ -736,7 +768,7 @@ class Pipeline:
         """
         self._steps = state["steps"]
         self._binding = (None, state.get("prefix", ""), state["manifest"])
-        self._bind_lock = threading.Lock()
+        self._bind_lock = threading.RLock()
         self._fits = ()
 
     def _ensure_bound(self) -> _PipelineBinding:
@@ -749,13 +781,14 @@ class Pipeline:
         binding: _PipelineBinding = self._binding
         if binding[2] is None:  # published last by _bind_stages, so a bound tree is fully bound
             return binding
-        with self._bind_lock:
-            binding = self._binding
-            if binding[2] is not None:
-                binding = self._bind_stages(
-                    _core.FittedPipeline.load_json(binding[2]), prefix=binding[1], reading=None, seen=set()
-                )
-            return binding
+
+        def load() -> _PipelineBinding:
+            _, prefix, manifest = self._binding
+            if manifest is None:  # another thread has loaded or fitted it meanwhile
+                return self._binding
+            return self._bind_stages(_unpickled_fit(manifest), prefix=prefix, reading=None, seen=set())
+
+        return _holding(self._bind_lock, load)
 
     def _refuse_new_steps(self) -> None:
         """Raise if this pipeline is fitted or being fitted.
@@ -795,14 +828,16 @@ class Pipeline:
             The nested plan tree as JSON-compatible data.
 
         """
-        with self._bind_lock:
+
+        def read() -> None:
             if id(self) not in reading:
                 reading[id(self)] = (self, self._steps)
                 # The fits that have ended are dropped here, when a fit reads
-                # the steps, and not as each fit ends: a lock taken there
-                # would be left held by an interrupt that lands right after
-                # it is taken.
+                # the steps, and not as each fit ends, which an interrupt
+                # could cut short.
                 self._fits = (*[other for other in self._fits if other.running], fit)
+
+        _holding(self._bind_lock, read)
         serialized_steps: list[list[Any]] = []
         for name, step in reading[id(self)][1]:
             if isinstance(step, Pipeline):
@@ -820,8 +855,7 @@ class Pipeline:
                 the steps of a loaded pipeline, which cannot change.
 
         """
-        with self._bind_lock:
-            self._bind_stages(handle, prefix="", reading=reading, seen=set())
+        _holding(self._bind_lock, partial(self._bind_stages, handle, prefix="", reading=reading, seen=set()))
 
     def _bind_stages(
         self, handle: _core.FittedPipeline, prefix: str, reading: _Reading | None, seen: set[int]
@@ -837,9 +871,11 @@ class Pipeline:
             seen: Ids of the steps already bound in this tree.
 
         Returns:
-            The binding it published.
+            The binding this pipeline has now.
 
         """
+        if _is_older_fit(handle, self._binding[0]):  # as in Transformer._bind
+            return self._binding
         steps: list[Step] = self._steps if reading is None else reading[id(self)][1]
         # REGRESSION: each occurrence has its own binding, even when
         # restoring a pickle that holds one object under two names. The
@@ -865,12 +901,15 @@ class Pipeline:
                 # nested pipeline, which binds its steps under its own lock.
                 # A bind here without that lock could end first, and the
                 # older fit was then bound over this one.
-                with step._bind_lock:
-                    step._bind_stages(handle, prefix=stage, reading=reading, seen=seen)
+                _holding(step._bind_lock, partial(step._bind_stages, handle, prefix=stage, reading=reading, seen=seen))
             else:
                 step._bind(handle, stage, standalone=False)
-        if distinct is not None:
-            self._steps = distinct
+        # REGRESSION: a fit stores the list it bound, also when it made no
+        # copies because it read a list an earlier fit had made them for. A
+        # third fit that ended in between had stored copies of its own, and
+        # those kept its fit.
+        if reading is not None or distinct is not None:
+            self._steps = steps if distinct is None else distinct
         # REGRESSION: the handle, the prefix and the cleared manifest are
         # published in one assignment, after every step: nothing observes a
         # half-bound tree. They used to be three attributes written one after
