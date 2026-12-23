@@ -30,9 +30,9 @@ jobs:
     # at snappy 1.2.2, which does not compile with that image's g++-14.
     runs-on: ubuntu-24.04
     # In this workflow's runs on GitHub's hosted runners, a Test job that
-    # passed took 20 to 31 minutes when it built Arrow (4 jobs) and 7 to 13
-    # when it restored Arrow from the cache (159 jobs). The default is six
-    # hours, which a hung test would otherwise spend.
+    # passed took 20 to 42 minutes when it built Arrow and 7 to 13 when it
+    # restored Arrow from the cache. The default is six hours, which a hung
+    # test would otherwise spend.
     timeout-minutes: 90
     env:
       CC: gcc-14
@@ -42,8 +42,14 @@ jobs:
       UV_LOCKED: "1"
     steps:
     - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+    # vcpkg builds everything again for another compiler, and a cache whose key
+    # is found is never saved again. So the key of the Arrow cache names the
+    # version of Ubuntu's compiler package, which its updates change.
     - name: Install build tools
-      run: sudo apt-get update && sudo apt-get install -y bison pkg-config g++-14
+      id: tools
+      run: |
+        sudo apt-get update && sudo apt-get install -y bison pkg-config g++-14
+        echo "compiler=$(dpkg-query --show --showformat='${Version}' g++-14)" >> "$GITHUB_OUTPUT"
     - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951  # v10.4.2
       with:
         # The uv that wrote uv.lock.
@@ -60,7 +66,7 @@ jobs:
       uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9  # v6.1.0
       with:
         path: ~/.cache/fast-feature-transform/vcpkg_installed
-        key: vcpkg-installed-v2-${{ runner.os }}-${{ hashFiles('vcpkg.json', 'triplets/*.cmake') }}
+        key: vcpkg-installed-v2-${{ runner.os }}-${{ steps.tools.outputs.compiler }}-${{ hashFiles('vcpkg.json', 'triplets/*.cmake') }}
     - name: Build static Arrow
       run: make vcpkg
     - name: Save the static Arrow build
@@ -100,7 +106,10 @@ jobs:
     steps:
     - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
     - name: Install build tools
-      run: sudo apt-get update && sudo apt-get install -y bison pkg-config g++-14
+      id: tools
+      run: |
+        sudo apt-get update && sudo apt-get install -y bison pkg-config g++-14
+        echo "compiler=$(dpkg-query --show --showformat='${Version}' g++-14)" >> "$GITHUB_OUTPUT"
     - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951  # v10.4.2
       with:
         version: "0.13.17"
@@ -112,7 +121,7 @@ jobs:
       uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9  # v6.1.0
       with:
         path: ~/.cache/fast-feature-transform/vcpkg_installed
-        key: vcpkg-installed-v2-${{ runner.os }}-${{ hashFiles('vcpkg.json', 'triplets/*.cmake') }}
+        key: vcpkg-installed-v2-${{ runner.os }}-${{ steps.tools.outputs.compiler }}-${{ hashFiles('vcpkg.json', 'triplets/*.cmake') }}
     - name: Build static Arrow
       run: make vcpkg
     - name: Test
@@ -140,7 +149,10 @@ jobs:
     steps:
     - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
     - name: Install build tools
-      run: sudo apt-get update && sudo apt-get install -y bison pkg-config g++-14
+      id: tools
+      run: |
+        sudo apt-get update && sudo apt-get install -y bison pkg-config g++-14
+        echo "compiler=$(dpkg-query --show --showformat='${Version}' g++-14)" >> "$GITHUB_OUTPUT"
     - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951  # v10.4.2
       with:
         version: "0.13.17"
@@ -152,7 +164,7 @@ jobs:
       uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9  # v6.1.0
       with:
         path: ~/.cache/fast-feature-transform/vcpkg_installed
-        key: vcpkg-installed-v2-${{ runner.os }}-${{ hashFiles('vcpkg.json', 'triplets/*.cmake') }}
+        key: vcpkg-installed-v2-${{ runner.os }}-${{ steps.tools.outputs.compiler }}-${{ hashFiles('vcpkg.json', 'triplets/*.cmake') }}
     - name: Build static Arrow
       run: make vcpkg
     - name: ThreadSanitizer
