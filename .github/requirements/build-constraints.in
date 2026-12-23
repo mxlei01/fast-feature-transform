@@ -1,7 +1,7 @@
 cmake==4.4.2
 hatch-fancy-pypi-readme==25.1.0
 hatchling==1.32.4
-nanobind==2.15.0
+nanobind==3.1.0
 ninja==1.13.0
 scikit-build-core==1.1.0
 setuptools-scm==10.3.4

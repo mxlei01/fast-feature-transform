@@ -7,7 +7,7 @@ build-constraints = [
     { name = "cmake", specifier = "==4.4.2" },
     { name = "hatch-fancy-pypi-readme", specifier = "==25.1.0" },
     { name = "hatchling", specifier = "==1.32.4" },
-    { name = "nanobind", specifier = "==2.15.0" },
+    { name = "nanobind", specifier = "==3.1.0" },
     { name = "ninja", specifier = "==1.13.0" },
     { name = "scikit-build-core", specifier = "==1.1.0" },
     { name = "setuptools-scm", specifier = "==10.3.4" },
@@ -203,7 +203,7 @@ dev = [
     { name = "clang-format", specifier = "==23.1.0" },
     { name = "cmake", specifier = ">=3.28" },
     { name = "hypothesis", specifier = ">=6.100" },
-    { name = "nanobind", specifier = ">=2.15,<3" },
+    { name = "nanobind", specifier = ">=3.1,<4" },
     { name = "ninja", specifier = ">=1.11" },
     { name = "numpy" },
     { name = "pyarrow", specifier = ">=22.0.0" },
@@ -215,7 +215,7 @@ dev = [
 ]
 wheel-tests = [
     { name = "hypothesis", specifier = ">=6.100" },
-    { name = "nanobind", specifier = ">=2.15,<3" },
+    { name = "nanobind", specifier = ">=3.1,<4" },
     { name = "numpy" },
     { name = "pyarrow", specifier = ">=22.0.0" },
     { name = "pytest", specifier = ">=9.1" },
@@ -316,11 +316,11 @@ wheels = [
 
 [[package]]
 name = "nanobind"
-version = "2.15.0"
+version = "3.1.0"
 source = { registry = "https://pypi.org/simple" }
-sdist = { url = "https://files.pythonhosted.org/packages/0d/08/cef3343279d2bde0baa57aadaacf7196ee336f12449c50c27f799c45b3f7/nanobind-2.15.0.tar.gz", hash = "sha256:3eace37a3b8cdadd531fcc6145263985b29821467161d34ff722b0644cf445b5", size = 1060056, upload-time = "2026-08-15T19:01:04.369Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/c7/1f/e28fae715401e8f57400e72aeaff4fde12046d31828164f34f61f0816da8/nanobind-3.1.0.tar.gz", hash = "sha256:6661e3dc1434d78781ccf7913442d90361dab395c3424efadb63bbb6ddea7ea3", size = 1145390, upload-time = "2026-09-18T15:59:42.726Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/d8/72/16a606cbea58be568475f450ece121b3fd62cffb390fd0f8eb8b410904f5/nanobind-2.15.0-py3-none-any.whl", hash = "sha256:91dae9305c6242cf63ab11a5c41594e234e7a22fd9fcc2c5c4ba80724abc1787", size = 271648, upload-time = "2026-08-15T19:01:02.477Z" },
+    { url = "https://files.pythonhosted.org/packages/36/c1/6fd56f7a02a478d54a1a3e6000eccd34b446b1c45cbf0d002fe5d2937126/nanobind-3.1.0-py3-none-any.whl", hash = "sha256:96984dbe8154ffb86e653b1b60aaeed6985c710c5e75ad0279eb87943c66292d", size = 316917, upload-time = "2026-09-18T15:59:37.796Z" },
 ]
 
 [[package]]

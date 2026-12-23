@@ -31,9 +31,9 @@ hatchling==1.32.4 \
     # via
     #   -r build-constraints.in
     #   hatch-fancy-pypi-readme
-nanobind==2.15.0 \
-    --hash=sha256:3eace37a3b8cdadd531fcc6145263985b29821467161d34ff722b0644cf445b5 \
-    --hash=sha256:91dae9305c6242cf63ab11a5c41594e234e7a22fd9fcc2c5c4ba80724abc1787
+nanobind==3.1.0 \
+    --hash=sha256:6661e3dc1434d78781ccf7913442d90361dab395c3424efadb63bbb6ddea7ea3 \
+    --hash=sha256:96984dbe8154ffb86e653b1b60aaeed6985c710c5e75ad0279eb87943c66292d
     # via -r build-constraints.in
 ninja==1.13.0 \
     --hash=sha256:11be2d22027bde06f14c343f01d31446747dbb51e72d00decca2eb99be911e2f \
