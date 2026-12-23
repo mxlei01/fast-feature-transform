@@ -46,15 +46,26 @@ std::string python_type_name(nb::handle value) {
 }
 
 // The UTF-8 form of a str, which the str keeps, or nothing for a str with a
-// lone surrogate, which has none.
+// lone surrogate, which has none. Any other error, such as a MemoryError, propagates.
 std::optional<std::string_view> utf8(nb::handle text) {
   Py_ssize_t size = 0;
   const char* const data = PyUnicode_AsUTF8AndSize(text.ptr(), &size);
   if (data == nullptr) {
+    if (!PyErr_ExceptionMatches(PyExc_UnicodeEncodeError)) throw nb::python_error();
     PyErr_Clear();
     return std::nullopt;
   }
   return std::string_view{data, static_cast<std::size_t>(size)};
+}
+
+// The value of an int in the record field called name.
+int64_t int64_value(nb::handle integer, const std::string& name) {
+  int overflow = 0;
+  const long long value = PyLong_AsLongLongAndOverflow(integer.ptr(), &overflow);
+  if (overflow != 0) {
+    throw fastfeaturetransform::Error("record value for '" + name + "' does not fit in a 64-bit integer");
+  }
+  return static_cast<int64_t>(value);
 }
 
 // The name of numpy's own type of a value, such as "float32", or an empty
@@ -266,12 +277,7 @@ RowValue read_other_value(nb::handle value, const std::string& name) {
       PyErr_Clear();
       throw unsupported();
     }
-    int overflow = 0;
-    const long long integer = PyLong_AsLongLongAndOverflow(index.ptr(), &overflow);
-    if (overflow != 0) {
-      throw fastfeaturetransform::Error("record value for '" + name + "' does not fit in a 64-bit integer");
-    }
-    return static_cast<int64_t>(integer);
+    return int64_value(index, name);
   }
   if (double real = 0.0; std::ranges::find(kNumpyFloats, numpy) != kNumpyFloats.end() && nb::try_cast(value, real)) {
     return real;
@@ -299,9 +305,8 @@ Row row_from_dict(const nb::dict& record) {
   // The values read after the walk, each with the index of its field in row.
   std::vector<std::pair<std::size_t, nb::object>> deferred;
   for (auto [key, value] : record) {
-    // Keys and values are read with the C API's own functions. nanobind's
-    // casters give the same values through a call of their own, and the one
-    // for std::string builds a string and then moves it.
+    // Keys, ints, floats and strs are read with the C API's own functions.
+    // nanobind's casters give the same values and take longer.
     if (!PyUnicode_Check(key.ptr())) throw fastfeaturetransform::Error("record keys must be str");
     if (const PyTypeObject* const key_type = Py_TYPE(key.ptr());
         key_type != &PyUnicode_Type &&
@@ -327,12 +332,8 @@ Row row_from_dict(const nb::dict& record) {
     } else if (nb::isinstance<nb::bool_>(value)) {
       row.emplace_back(std::move(name), nb::cast<bool>(value));
     } else if (nb::isinstance<nb::int_>(value)) {
-      int overflow = 0;
-      const long long integer = PyLong_AsLongLongAndOverflow(value.ptr(), &overflow);
-      if (overflow != 0) {
-        throw fastfeaturetransform::Error("record value for '" + name + "' does not fit in a 64-bit integer");
-      }
-      row.emplace_back(std::move(name), static_cast<int64_t>(integer));
+      const int64_t integer = int64_value(value, name);
+      row.emplace_back(std::move(name), integer);
     } else if (nb::isinstance<nb::float_>(value)) {
       row.emplace_back(std::move(name), PyFloat_AS_DOUBLE(value.ptr()));
     } else if (nb::isinstance<nb::str>(value)) {

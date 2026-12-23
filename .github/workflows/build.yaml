@@ -75,8 +75,8 @@ jobs:
         uv sync
         make python-lint
         make audit
-        # Python's debug allocator ends the process when the extension uses
-        # Python's memory without a thread state.
+        # Python's debug allocator ends the process when the extension calls
+        # Python's allocator without a thread state.
         PYTHONMALLOC=debug make python-test
         make cpp-lint
         make cpp-test

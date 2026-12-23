@@ -465,6 +465,38 @@ def test_transform_dict_rejects_unconvertible_values_by_name(source: str) -> Non
         pipeline.transform_dict({"device": "ios", "blob": b"x"})
 
 
+class _Whole:
+    """An integer-like value, read through its __index__."""
+
+    def __init__(self, value: int) -> None:
+        """Keep the int.
+
+        Args:
+            value: What __index__ returns.
+
+        """
+        self.value: int = value
+
+    def __index__(self) -> int:
+        """Return the int.
+
+        Returns:
+            The int.
+
+        """
+        return self.value
+
+
+@pytest.mark.parametrize("make", [int, _Whole])
+def test_transform_dict_reads_ints_up_to_both_bounds_of_int64(source: str, make: type) -> None:
+    pipeline: Pipeline = Pipeline([("e", LabelEncoder(columns=["device"]))]).fit([source])
+    for bound, beyond in ((-INT64_MAX - 1, -INT64_MAX - 2), (INT64_MAX, INT64_MAX + 1)):
+        assert pipeline.transform_dict({"device": "ios", "n": make(bound)})["n"] == bound
+        for refused in (beyond, 2 * beyond):
+            with pytest.raises(EngineError, match="^record value for 'n' does not fit in a 64-bit integer$"):
+                pipeline.transform_dict({"device": "ios", "n": make(refused)})
+
+
 def test_transform_dict_refuses_a_record_that_is_not_a_dict(source: str) -> None:
     # REGRESSION: a record that is not a dict raises a TypeError that names
     # transform_dict and the record's type. The TypeError used to name the

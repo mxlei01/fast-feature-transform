@@ -369,8 +369,8 @@ def test_a_transformer_copies_and_pickles_while_another_thread_fits_it_for_the_f
     assert (child.returncode, child.stdout) == (0, "[] True\n"), child.stderr
 
 
-# Each case makes two objects of the extension in a thread of its own. One is
-# dropped there, and the main thread drops the other after the thread has ended.
+# Each case makes two pipelines in a thread of its own. One is dropped there,
+# and the main thread drops the other after the thread has ended.
 THREAD_END_CHILD: str = """
 import copy
 import pickle
@@ -422,9 +422,9 @@ print("ended")
 
 def test_a_thread_that_made_a_pipeline_ends_under_the_debug_allocator(tmp_path: Path) -> None:
     # REGRESSION: Python's debug allocator, which -X dev turns on, ends the
-    # process when memory is freed without a thread state. nanobind before 3.0
-    # freed a thread's memory that way on a free-threaded build when the thread
-    # ended, if it had made an object of the extension.
+    # process at a call of PyMem_Free without a thread state, even for a null
+    # pointer. nanobind 2.15 made that call on a free-threaded build when a
+    # thread ended that had received a pipeline from the extension.
     command: list[str] = [sys.executable, "-X", "dev", "-c", THREAD_END_CHILD]
     arguments: list[str] = [str(tmp_path / "x.parquet"), str(tmp_path / "saved")]
     child = subprocess.run(  # nosec B603
