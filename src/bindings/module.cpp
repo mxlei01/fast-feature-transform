@@ -45,6 +45,29 @@ std::string python_type_name(nb::handle value) {
   return {data, static_cast<std::size_t>(size)};
 }
 
+// The UTF-8 form of a str, which the str keeps, or nothing for a str with a
+// lone surrogate, which has none. Any other error, such as a MemoryError, propagates.
+std::optional<std::string_view> utf8(nb::handle text) {
+  Py_ssize_t size = 0;
+  const char* const data = PyUnicode_AsUTF8AndSize(text.ptr(), &size);
+  if (data == nullptr) {
+    if (!PyErr_ExceptionMatches(PyExc_UnicodeEncodeError)) throw nb::python_error();
+    PyErr_Clear();
+    return std::nullopt;
+  }
+  return std::string_view{data, static_cast<std::size_t>(size)};
+}
+
+// The value of an int in the record field called name.
+int64_t int64_value(nb::handle integer, const std::string& name) {
+  int overflow = 0;
+  const long long value = PyLong_AsLongLongAndOverflow(integer.ptr(), &overflow);
+  if (overflow != 0) {
+    throw fastfeaturetransform::Error("record value for '" + name + "' does not fit in a 64-bit integer");
+  }
+  return static_cast<int64_t>(value);
+}
+
 // The name of numpy's own type of a value, such as "float32", or an empty
 // view for a value of any other type. numpy's types are static types, whose
 // C name holds the module and the name together: "numpy.float32". A class
@@ -114,11 +137,6 @@ const std::unordered_map<std::string, std::pair<int64_t, int64_t>> kMicroseconds
 // Python's hasattr tells it: an AttributeError means none, and any other
 // error the lookup raises propagates. nb::hasattr instead hands such an
 // error to sys.unraisablehook and answers false.
-//
-// The record path fetches every attribute it calls with into an object
-// first, with this or nb::getattr. nanobind converts a call's arguments in a
-// function that cannot throw, so a lookup passed to a call as
-// value.attr(name) that fails there ends the process.
 nb::object optional_attr(nb::handle value, const char* attribute) {
   PyObject* found = nullptr;
   if (PyObject_GetOptionalAttrString(value.ptr(), attribute, &found) < 0) throw nb::python_error();
@@ -259,12 +277,7 @@ RowValue read_other_value(nb::handle value, const std::string& name) {
       PyErr_Clear();
       throw unsupported();
     }
-    int overflow = 0;
-    const long long integer = PyLong_AsLongLongAndOverflow(index.ptr(), &overflow);
-    if (overflow != 0) {
-      throw fastfeaturetransform::Error("record value for '" + name + "' does not fit in a 64-bit integer");
-    }
-    return static_cast<int64_t>(integer);
+    return int64_value(index, name);
   }
   if (double real = 0.0; std::ranges::find(kNumpyFloats, numpy) != kNumpyFloats.end() && nb::try_cast(value, real)) {
     return real;
@@ -292,11 +305,8 @@ Row row_from_dict(const nb::dict& record) {
   // The values read after the walk, each with the index of its field in row.
   std::vector<std::pair<std::size_t, nb::object>> deferred;
   for (auto [key, value] : record) {
-    // A key is read with the calls nanobind's caster for std::string makes,
-    // without the string the caster builds and then moves, and the test for
-    // an exact str sits beside the test for a str. A record of 30 float
-    // fields through one Select step took a sixth less time than through
-    // nb::try_cast (an Apple M4, one thread).
+    // Keys, ints, floats and strs are read with the C API's own functions.
+    // nanobind's casters give the same values and take longer.
     if (!PyUnicode_Check(key.ptr())) throw fastfeaturetransform::Error("record keys must be str");
     if (const PyTypeObject* const key_type = Py_TYPE(key.ptr());
         key_type != &PyUnicode_Type &&
@@ -314,32 +324,25 @@ Row row_from_dict(const nb::dict& record) {
     const bool key_can_wait = !PyUnicode_IS_ASCII(key.ptr());
     const nb::object held_key = key_can_wait ? nb::borrow(key) : nb::object();
     nb::object held_value = key_can_wait ? nb::borrow(value) : nb::object();
-    Py_ssize_t name_size = 0;
-    const char* const name_data = PyUnicode_AsUTF8AndSize(key.ptr(), &name_size);
-    if (name_data == nullptr) {  // a str with a lone surrogate has no UTF-8 form
-      PyErr_Clear();
-      throw fastfeaturetransform::Error("record keys must be str");
-    }
-    std::string name(name_data, static_cast<std::size_t>(name_size));
+    const std::optional<std::string_view> key_text = utf8(key);
+    if (!key_text) throw fastfeaturetransform::Error("record keys must be str");
+    std::string name(*key_text);
     if (value.is_none()) {
       row.emplace_back(std::move(name), std::monostate{});
     } else if (nb::isinstance<nb::bool_>(value)) {
       row.emplace_back(std::move(name), nb::cast<bool>(value));
     } else if (nb::isinstance<nb::int_>(value)) {
-      int64_t integer = 0;
-      if (!nb::try_cast(value, integer)) {
-        throw fastfeaturetransform::Error("record value for '" + name + "' does not fit in a 64-bit integer");
-      }
+      const int64_t integer = int64_value(value, name);
       row.emplace_back(std::move(name), integer);
     } else if (nb::isinstance<nb::float_>(value)) {
-      row.emplace_back(std::move(name), nb::cast<double>(value));
+      row.emplace_back(std::move(name), PyFloat_AS_DOUBLE(value.ptr()));
     } else if (nb::isinstance<nb::str>(value)) {
       if (!PyUnicode_IS_ASCII(value.ptr())) held_value = nb::borrow(value);
-      std::string text;
-      if (!nb::try_cast(value, text)) {
+      const std::optional<std::string_view> text = utf8(value);
+      if (!text) {
         throw fastfeaturetransform::Error("record value for '" + name + "' is not encodable as UTF-8");
       }
-      row.emplace_back(std::move(name), std::move(text));
+      row.emplace_back(std::move(name), std::string(*text));
     } else if (converts_without_python(value.ptr())) {
       held_value = nb::borrow(value);
       RowValue read = read_other_value(value, name);
@@ -369,8 +372,8 @@ nb::dict row_to_dict(const Row& row) {
           }
         },
         value);
-    // Straight into the dict: record[key] = out adds a reference round trip and
-    // an out-of-line call per field, which an expanding encoder pays for every
+    // Straight into the dict: record[key] = out takes and drops one more
+    // reference to the value, which an expanding encoder pays for every
     // generated column of every record it serves.
     nb::object key = nb::cast(name);
     if (PyDict_SetItem(record.ptr(), key.ptr(), out.ptr()) != 0) throw nb::python_error();

@@ -19,7 +19,7 @@ pyproject.toml for the rest. SciPy's is the version the scikit-learn fixtures ar
 11. xsimd 14.3.0: BSD-3-Clause
 12. simdjson 5.0.5, with the code it bundles: Apache-2.0 (chosen from Apache-2.0 or MIT), and the licenses its section
     gives for the bundled code
-13. nanobind 2.15.0: BSD-3-Clause
+13. nanobind 3.1.0: BSD-3-Clause
 14. tsl::robin_map 1.4.0, in nanobind: MIT
 15. nlohmann/json 3.11.3: MIT
 16. unordered_dense 4.5.0: MIT
@@ -3403,7 +3403,7 @@ modified, or distributed except according to those terms.
 
 
 ================================================================================
-13. nanobind 2.15.0
+13. nanobind 3.1.0
 ================================================================================
 
 Copyright (c) 2022 Wenzel Jakob <wenzel.jakob@epfl.ch>, All rights reserved.

@@ -81,7 +81,9 @@ jobs:
         uv sync
         make python-lint
         make audit
-        make python-test
+        # Python's debug allocator ends the process when the extension calls
+        # Python's allocator without a thread state.
+        PYTHONMALLOC=debug make python-test
         make cpp-lint
         make cpp-test
     - name: Native sanitizers

@@ -369,6 +369,71 @@ def test_a_transformer_copies_and_pickles_while_another_thread_fits_it_for_the_f
     assert (child.returncode, child.stdout) == (0, "[] True\n"), child.stderr
 
 
+# Each case makes two pipelines in a thread of its own. One is dropped there,
+# and the main thread drops the other after the thread has ended.
+THREAD_END_CHILD: str = """
+import copy
+import pickle
+import sys
+import threading
+
+import pyarrow as pa
+import pyarrow.parquet as pq
+
+from fast_feature_transform import Pipeline, StandardScaler
+
+source, saved = sys.argv[1:]
+pq.write_table(pa.table({"x": [1.0, 3.0]}), source)
+pipeline = Pipeline([("scale", StandardScaler())]).fit([source], threads=1)
+pipeline.save(saved)
+pickled = pickle.dumps(pipeline)
+kept = []
+
+
+def fitted():
+    return Pipeline([("scale", StandardScaler())]).fit([source], threads=1)
+
+
+def loaded():
+    return Pipeline.load(saved)
+
+
+def unpickled():
+    return pickle.loads(pickled)
+
+
+def copied():
+    return copy.deepcopy(pipeline)
+
+
+def use(make):
+    kept.append(make())
+    print(make.__name__, kept[-1].transform_dict({"x": 1.0}), make().transform_dict({"x": 3.0}), flush=True)
+
+
+for make in (fitted, loaded, unpickled, copied):
+    thread = threading.Thread(target=use, args=(make,))
+    thread.start()
+    thread.join()
+kept.clear()
+print("ended")
+"""
+
+
+def test_a_thread_that_made_a_pipeline_ends_under_the_debug_allocator(tmp_path: Path) -> None:
+    # REGRESSION: Python's debug allocator, which -X dev turns on, ends the
+    # process at a call of PyMem_Free without a thread state, even for a null
+    # pointer. nanobind 2.15 made that call on a free-threaded build when a
+    # thread ended that had received a pipeline from the extension.
+    command: list[str] = [sys.executable, "-X", "dev", "-c", THREAD_END_CHILD]
+    arguments: list[str] = [str(tmp_path / "x.parquet"), str(tmp_path / "saved")]
+    child = subprocess.run(  # nosec B603
+        [*command, *arguments], capture_output=True, text=True, cwd=tmp_path, timeout=60, check=False
+    )
+    answers: list[str] = [f"{made} {{'x': -1.0}} {{'x': 1.0}}" for made in ("fitted", "loaded", "unpickled", "copied")]
+    assert (child.returncode, child.stdout.splitlines()) == (0, [*answers, "ended"]), child.stderr
+
+
 # Each case converts a record with a value that leaves the record while the
 # record path reads it, and prints the result and what the values recorded.
 # Reading a freed value crashes or hangs the process, so the cases run in a

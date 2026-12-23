@@ -152,7 +152,8 @@ make cpp-sanitize  # the C++ tests under AddressSanitizer and UndefinedBehaviorS
 | `parity-fixtures`, `sklearn-fixtures` | regenerate the expected values from category_encoders and scikit-learn (needs the network) |
 | `release-requirements` | the hashed lists `release.yaml` installs from (needs the network) |
 
-CI runs the same checks without formatting, plus `cpp-sanitize` and the standard-CPython tests. ThreadSanitizer runs
+CI runs the same checks without formatting, plus `cpp-sanitize` and the standard-CPython tests. It runs the
+free-threaded Python tests with Python's debug allocator: `PYTHONMALLOC=debug make python-test`. ThreadSanitizer runs
 weekly and on demand: `gh workflow run build.yaml --ref <branch>` runs every job on a branch.
 
 ### Writing C++

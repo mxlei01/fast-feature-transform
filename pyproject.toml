@@ -1,5 +1,5 @@
 [build-system]
-requires = ["scikit-build-core>=1.0", "nanobind>=2.15,<3", "setuptools-scm>=8"]
+requires = ["scikit-build-core>=1.0", "nanobind>=3.1,<4", "setuptools-scm>=8"]
 build-backend = "scikit_build_core.build"
 
 [project]
@@ -53,7 +53,7 @@ dev = [
 # wheel: make release-requirements exports it from uv.lock with its hashes.
 wheel-tests = [
     "hypothesis>=6.100",
-    "nanobind>=2.15,<3",
+    "nanobind>=3.1,<4",
     "numpy",
     "pyarrow>=22.0.0",
     "pytest>=9.1",
@@ -120,7 +120,7 @@ build-constraint-dependencies = [
     "cmake==4.4.2",
     "hatch-fancy-pypi-readme==25.1.0",
     "hatchling==1.32.4",
-    "nanobind==2.15.0",
+    "nanobind==3.1.0",
     "ninja==1.13.0",
     "scikit-build-core==1.1.0",
     "setuptools-scm==10.3.4",
