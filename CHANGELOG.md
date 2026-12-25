@@ -1,5 +1,31 @@
 # Changelog
 
+## 0.0.7
+
+Fits, transforms and saved pipelines give the same results as in 0.0.6. Pipelines and pickles saved by 0.0.1 to 0.0.6
+load in this version and answer as they do in 0.0.6, and 0.0.6 loads those saved by this version. The extension is built
+with nanobind 3.1.0, where 0.0.6 used 2.15.0, and a build from source needs nanobind 3.1 or later.
+
+Fixed:
+
+- On free-threaded CPython with Python's debug allocator (`python -X dev` or `PYTHONMALLOC=debug`), the process no
+  longer aborts when a thread ends that fitted a pipeline or a single step, loaded a pipeline, or was the first to use
+  an unpickled or deep-copied one. Every earlier version aborted with "Python memory allocator called without an active
+  thread state". Without the debug allocator nothing went wrong.
+- An application that starts free-threaded CPython, ends it and starts it again in one process can import the package
+  again. The second import used to raise `AttributeError` or crash the process.
+- If memory runs out while `transform_dict` reads a string or an int, it raises `MemoryError`. A string value could end
+  the process instead, unless it was very short, and an `EngineError` could say that the value is not encodable as UTF-8
+  or does not fit in 64 bits, or that the key is not a str. A numpy `datetime64` could end the process too, which it no
+  longer does.
+
+Changed:
+
+- Two interpreters that share a GIL in one process, as mod_wsgi makes them for two applications on standard CPython,
+  still cannot both use the package, but now the first one fails instead of the second. The import in the second one
+  used to raise `AttributeError`, and the first one went on working. The import succeeds now, and from then on the first
+  one gets a `TypeError` from the pipelines it holds and from every fit. Run each application in a process of its own.
+
 ## 0.0.6
 
 Pipelines and pickles saved by 0.0.1 to 0.0.5 load in this version and answer as they do in 0.0.5, and 0.0.5 loads those
